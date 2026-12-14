@@ -14,10 +14,15 @@ interface UserRow {
 }
 
 export const UsersAdminPage: React.FC = () => {
-  const { apiFetch, user, previewClient } = useAuth();
+  const { apiFetch, user, previewClient, activeBranding, navigate } = useAuth();
+  const isDemoMode = Boolean(
+    user?.isDemo ||
+      previewClient ||
+      (user?.role !== 'SUPER_ADMIN' && activeBranding?.clientId === 'client-flagship')
+  );
   const inDemoOrTenantView = user?.role !== 'SUPER_ADMIN' || Boolean(previewClient);
   const [users, setUsers] = useState<UserRow[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(!isDemoMode);
   const [email, setEmail] = useState('');
   const [name, setName] = useState('');
   const [role, setRole] = useState<UserRole>('BME_TECHNICIAN');
@@ -25,6 +30,11 @@ export const UsersAdminPage: React.FC = () => {
   const [err, setErr] = useState<string | null>(null);
 
   useEffect(() => {
+    if (isDemoMode) {
+      setUsers([]);
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     apiFetch<UserRow[]>(inDemoOrTenantView ? '/users?tenantOnly=1' : '/users')
       .then((rows) =>
@@ -32,7 +42,25 @@ export const UsersAdminPage: React.FC = () => {
       )
       .catch((e2) => setErr(e2 instanceof Error ? e2.message : 'Unable to load users.'))
       .finally(() => setLoading(false));
-  }, [apiFetch, inDemoOrTenantView]);
+  }, [apiFetch, inDemoOrTenantView, isDemoMode]);
+
+  if (isDemoMode) {
+    return (
+      <div className="mx-auto max-w-lg rounded-xl border border-rose-200 bg-white p-8 text-center dark:border-rose-900 dark:bg-[#141836]">
+        <h1 className="font-display text-lg font-bold text-[#D9232E]">User Access Restricted in Demo</h1>
+        <p className="mt-2 text-xs text-slate-600 dark:text-slate-300">
+          Directory management and account provisioning are disabled in live demo preview sessions.
+        </p>
+        <button
+          type="button"
+          onClick={() => navigate('/dashboard')}
+          className="mt-4 rounded-md bg-[#211D70] px-4 py-2 text-xs font-semibold text-white hover:bg-[#181454]"
+        >
+          Return to Console Home
+        </button>
+      </div>
+    );
+  }
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -155,7 +183,12 @@ export const UsersAdminPage: React.FC = () => {
 };
 
 export const ApiDocsPage: React.FC = () => {
-  const { apiFetch } = useAuth();
+  const { apiFetch, user, previewClient, activeBranding, navigate } = useAuth();
+  const isDemoMode = Boolean(
+    user?.isDemo ||
+      previewClient ||
+      (user?.role !== 'SUPER_ADMIN' && activeBranding?.clientId === 'client-flagship')
+  );
   const [spec, setSpec] = useState<{
     info?: { title: string; version: string; description: string };
     paths?: Record<string, Record<string, { summary?: string }>>;
@@ -167,8 +200,27 @@ export const ApiDocsPage: React.FC = () => {
   const [probing, setProbing] = useState(false);
 
   useEffect(() => {
+    if (isDemoMode) return;
     apiFetch<typeof spec>('/openapi.json').then(setSpec).catch(() => {});
-  }, [apiFetch]);
+  }, [apiFetch, isDemoMode]);
+
+  if (isDemoMode) {
+    return (
+      <div className="mx-auto max-w-lg rounded-xl border border-rose-200 bg-white p-8 text-center dark:border-rose-900 dark:bg-[#141836]">
+        <h1 className="font-display text-lg font-bold text-[#D9232E]">API Explorer Restricted in Demo</h1>
+        <p className="mt-2 text-xs text-slate-600 dark:text-slate-300">
+          Developer endpoints and API schema exploration are disabled in live demo preview sessions.
+        </p>
+        <button
+          type="button"
+          onClick={() => navigate('/dashboard')}
+          className="mt-4 rounded-md bg-[#211D70] px-4 py-2 text-xs font-semibold text-white hover:bg-[#181454]"
+        >
+          Return to Console Home
+        </button>
+      </div>
+    );
+  }
 
   const rows = React.useMemo(() => {
     if (!spec?.paths) return [];

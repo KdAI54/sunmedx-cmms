@@ -57,6 +57,12 @@ const RouterView: React.FC = () => {
     );
   }
 
+  const isDemoMode = Boolean(
+    previewClient ||
+      user.isDemo ||
+      (user.role !== 'SUPER_ADMIN' && activeBranding?.clientId === 'client-flagship')
+  );
+
   const isModuleDisabled = (modKey: string) =>
     Boolean(
       activeBranding?.enabledModules &&
@@ -200,9 +206,44 @@ const RouterView: React.FC = () => {
       const std = cleanRoute.match(/^\/compliance\/([^/]+)$/)![1].toUpperCase() as AccreditationStandard;
       page = <CompliancePage mode="standard" standard={std} />;
     }
-  } else if (cleanRoute === '/users') page = <UsersAdminPage />;
-  else if (cleanRoute === '/api-docs') {
-    page = isModuleDisabled('API_DOCS') ? renderModuleBlocked('API Explorer') : <ApiDocsPage />;
+  } else if (cleanRoute === '/users') {
+    page = isDemoMode ? (
+      <div className="mx-auto max-w-lg rounded-xl border border-rose-200 bg-white p-8 text-center dark:border-rose-900 dark:bg-[#141836]">
+        <h1 className="font-display text-lg font-bold text-[#D9232E]">User Access Restricted in Demo</h1>
+        <p className="mt-2 text-xs text-slate-600 dark:text-slate-300">
+          Directory management and account provisioning are disabled in live demo preview sessions.
+        </p>
+        <button
+          type="button"
+          onClick={() => navigate(user.role === 'VENDOR' ? '/vendor-portal' : '/dashboard')}
+          className="mt-4 rounded-md bg-[#211D70] px-4 py-2 text-xs font-semibold text-white hover:bg-[#181454]"
+        >
+          Return to Console Home
+        </button>
+      </div>
+    ) : (
+      <UsersAdminPage />
+    );
+  } else if (cleanRoute === '/api-docs') {
+    page = isDemoMode ? (
+      <div className="mx-auto max-w-lg rounded-xl border border-rose-200 bg-white p-8 text-center dark:border-rose-900 dark:bg-[#141836]">
+        <h1 className="font-display text-lg font-bold text-[#D9232E]">API Explorer Restricted in Demo</h1>
+        <p className="mt-2 text-xs text-slate-600 dark:text-slate-300">
+          Developer endpoints and API schema exploration are disabled in live demo preview sessions.
+        </p>
+        <button
+          type="button"
+          onClick={() => navigate(user.role === 'VENDOR' ? '/vendor-portal' : '/dashboard')}
+          className="mt-4 rounded-md bg-[#211D70] px-4 py-2 text-xs font-semibold text-white hover:bg-[#181454]"
+        >
+          Return to Console Home
+        </button>
+      </div>
+    ) : isModuleDisabled('API_DOCS') ? (
+      renderModuleBlocked('API Explorer')
+    ) : (
+      <ApiDocsPage />
+    );
   }
 
   return <AppLayout>{page}</AppLayout>;

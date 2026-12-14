@@ -70,8 +70,12 @@ export function createApiApp(options: CreateApiAppOptions) {
     c.header('Access-Control-Allow-Headers', 'Content-Type, Authorization');
     c.header('X-Content-Type-Options', 'nosniff');
     c.header('Referrer-Policy', 'strict-origin-when-cross-origin');
-    c.header('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    c.header('Permissions-Policy', 'camera=(self), microphone=(), geolocation=()');
     c.header('X-DNS-Prefetch-Control', 'off');
+    c.header('X-Robots-Tag', 'noindex, nofollow');
+    if (!c.req.path.startsWith('/api/v1/media/')) {
+      c.header('Cache-Control', 'no-store, no-cache, must-revalidate');
+    }
 
     if (c.req.method === 'OPTIONS') {
       return c.body(null, 204);

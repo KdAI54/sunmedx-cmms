@@ -4,11 +4,14 @@ import type {
   AssetCriticality,
   Calibration,
   CalibrationResult,
+  CallLog,
   CallLogStatus,
   CallPriority,
   CapaRecord,
   ComplianceRecord,
   ContractStatus,
+  NabhReadinessArea,
+  NabhReadinessReport,
   PreventiveMaintenanceSchedule,
   WorkOrder,
   WorkOrderPriority,
@@ -231,12 +234,11 @@ export function evaluatePmTrigger(
     | 'triggerType'
     | 'logicOperator'
     | 'nextDueAt'
-    | 'intervalHours'
-    | 'intervalCycles'
     | 'thresholdValue'
     | 'thresholdOperator'
     | 'overdueBlockDays'
-  >,
+  > &
+    Partial<Pick<PreventiveMaintenanceSchedule, 'intervalHours' | 'intervalCycles'>>,
   ctx: PmConditionContext
 ): PmEvaluation {
   const now = ctx.nowMs ?? Date.now();
@@ -409,6 +411,355 @@ export function calculateComplianceReadiness(records: ComplianceRecord[]): Compl
     gapClauses,
     pendingClauses,
     byStandard,
+  };
+}
+
+export const NABH_STANDARD_TITLE = 'NABH 6th Edition, Facility Management & Safety (medical equipment)';
+export const NABH_INDICATOR_TITLE = 'Internal readiness indicator';
+export const NABH_INDICATOR_NOTE = 'Self-assessment from your records. Not an accreditation score.';
+export const NABH_DISCLAIMER = 'Supports NABH preparation. Final compliance is determined by NABH assessors.';
+
+export interface NabhReadinessInput {
+  assets: Array<
+    Pick<
+      Asset,
+      'id' | 'name' | 'serialNumber' | 'umdnsCode' | 'status' | 'riskScore' | 'criticality' | 'runHours' | 'useCycles'
+    >
+  >;
+  pmSchedules: Array<
+    Pick<
+      PreventiveMaintenanceSchedule,
+      | 'id'
+      | 'assetId'
+      | 'assetName'
+      | 'triggerType'
+      | 'logicOperator'
+      | 'nextDueAt'
+      | 'thresholdValue'
+      | 'thresholdOperator'
+      | 'status'
+      | 'overdueBlockDays'
+    >
+  >;
+  calibrations: Array<
+    Pick<
+      Calibration,
+      'id' | 'assetId' | 'assetName' | 'result' | 'nextDueAt' | 'isClinicallyBlocked' | 'assetStatus' | 'certificateFileName'
+    >
+  >;
+  callLogs: Array<
+    Pick<
+      CallLog,
+      'id' | 'assetId' | 'assetName' | 'assetFreeText' | 'receivedAt' | 'priority' | 'status' | 'acknowledgedAt' | 'linkedWorkOrderId'
+    >
+  >;
+  workOrders: Array<
+    Pick<WorkOrder, 'id' | 'assetId' | 'assetName' | 'type' | 'status' | 'priority' | 'capaRequired' | 'reportedAt' | 'slaDeadline'>
+  >;
+  capaRecords: Array<Pick<CapaRecord, 'id' | 'workOrderId' | 'actionStatus' | 'rootCauseWhy1' | 'correctiveAction'>>;
+  staffMembers: Array<{ id: string; name: string; role: string; qualification?: string | null }>;
+  nowMs?: number;
+}
+
+export function computeNabhReadinessReport(input: NabhReadinessInput): NabhReadinessReport {
+  const nowMs = input.nowMs ?? Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+
+  // 1. Equipment Inventory and Logs
+  const activeAssets = input.assets.filter((a) => a.status !== 'DECOMMISSIONED');
+  const linkedAssets = activeAssets.filter(
+    (a) => Boolean(a.umdnsCode?.trim()) && Boolean(a.serialNumber?.trim()) && a.riskScore > 0
+  );
+  const missingAssets = activeAssets.filter(
+    (a) => !a.umdnsCode?.trim() || !a.serialNumber?.trim() || a.riskScore <= 0
+  );
+  const invTotal = activeAssets.length;
+  const invLinked = linkedAssets.length;
+  const invStatus: NabhReadinessArea['status'] =
+    invTotal > 0 && invLinked === invTotal ? 'Ready' : invLinked > 0 ? 'Partial' : 'Gap';
+  const areaInventory: NabhReadinessArea = {
+    id: 'nabh-inventory',
+    key: 'inventory_logs',
+    name: 'Equipment Inventory and Logs',
+    description: 'every device registered and logged',
+    status: invStatus,
+    linkedCount: invLinked,
+    totalCount: invTotal,
+    countLabel: `${invLinked} of ${invTotal} linked`,
+    gapSummary:
+      missingAssets.length === 0
+        ? 'All active devices registered with UMDNS classification, serial tracking, and risk scores'
+        : `${missingAssets.map((a) => `${a.name} (${a.id.toUpperCase()})`).slice(0, 3).join(', ')} missing register fields`,
+    gapItems: missingAssets.slice(0, 5).map((a) => ({
+      label: `${a.name} (${a.id.toUpperCase()})`,
+      linkPath: `/assets/${a.id}`,
+    })),
+    evidenceWorkOrderIds: [],
+    evidenceCalibrationIds: [],
+    evidenceCallLogIds: [],
+    lastCheckedAt: nowIso,
+  };
+
+  // 2. Preventive Maintenance
+  const assetById = new Map(input.assets.map((a) => [a.id, a]));
+  const overduePms = input.pmSchedules.filter((pm) => {
+    const asset = assetById.get(pm.assetId) ?? { runHours: 0, useCycles: 0 };
+    const evalPm = evaluatePmTrigger(pm, {
+      nowMs,
+      currentRunHours: asset.runHours ?? 0,
+      currentCycles: asset.useCycles ?? 0,
+    });
+    return evalPm.isOverdue && pm.status !== 'COMPLETED';
+  });
+  const pmTotal = input.pmSchedules.length;
+  const pmOnTime = Math.max(0, pmTotal - overduePms.length);
+  const pmStatus: NabhReadinessArea['status'] =
+    pmTotal > 0 && overduePms.length === 0
+      ? 'Ready'
+      : overduePms.length <= Math.max(2, Math.floor(pmTotal * 0.35)) && pmOnTime > 0
+        ? 'Partial'
+        : 'Gap';
+  const areaPm: NabhReadinessArea = {
+    id: 'nabh-pm',
+    key: 'preventive_maintenance',
+    name: 'Preventive Maintenance',
+    description: 'schedules completed on time',
+    status: pmStatus,
+    linkedCount: pmOnTime,
+    totalCount: pmTotal,
+    countLabel: `${pmOnTime} of ${pmTotal} on time`,
+    gapSummary:
+      overduePms.length === 0
+        ? 'All active preventive maintenance schedules are within due window'
+        : overduePms
+            .map((pm) => `${pm.assetName || assetById.get(pm.assetId)?.name || pm.assetId} (${pm.id.toUpperCase()})`)
+            .join(', '),
+    gapItems: overduePms.map((pm) => ({
+      label: `${pm.assetName || assetById.get(pm.assetId)?.name || pm.assetId} (${pm.id.toUpperCase()})`,
+      linkPath: `/pm/${pm.id}`,
+    })),
+    evidenceWorkOrderIds: input.workOrders
+      .filter((w) => w.type === 'PREVENTIVE')
+      .map((w) => w.id)
+      .slice(0, 4),
+    evidenceCalibrationIds: [],
+    evidenceCallLogIds: [],
+    lastCheckedAt: nowIso,
+  };
+
+  // 3. Calibration
+  const calEvaluated = input.calibrations.map((c) => ({
+    cal: c,
+    rowStatus: getCalibrationRowStatus(c, nowMs),
+  }));
+  const failedOrOverdueCals = calEvaluated.filter(
+    ({ rowStatus }) => rowStatus.status === 'CLINICALLY_BLOCKED' || rowStatus.status === 'OVERDUE'
+  );
+  const expiringCals = calEvaluated.filter(({ rowStatus }) => rowStatus.status === 'EXPIRING');
+  const calTotal = input.calibrations.length;
+  const calCurrent = Math.max(0, calTotal - failedOrOverdueCals.length);
+  const calStatus: NabhReadinessArea['status'] =
+    calTotal === 0 || failedOrOverdueCals.length > 0
+      ? 'Gap'
+      : expiringCals.length > 0
+        ? 'Partial'
+        : 'Ready';
+  const calGapItems = [
+    ...failedOrOverdueCals.map(({ cal }) => ({
+      label: `${cal.assetName || assetById.get(cal.assetId)?.name || cal.assetId} (${cal.id.toUpperCase()} — ${
+        cal.isClinicallyBlocked || cal.result === 'FAIL' ? 'failed & clinically locked out' : 'overdue'
+      })`,
+      linkPath: `/calibration/${cal.id}`,
+    })),
+    ...expiringCals.map(({ cal, rowStatus }) => ({
+      label: `${cal.assetName || assetById.get(cal.assetId)?.name || cal.assetId} (${cal.id.toUpperCase()} — due in ${Math.max(0, rowStatus.daysRemaining)}d)`,
+      linkPath: `/calibration/${cal.id}`,
+    })),
+  ];
+  const areaCalibration: NabhReadinessArea = {
+    id: 'nabh-calibration',
+    key: 'calibration',
+    name: 'Calibration',
+    description: 'current, traceable certificates, failed units locked out',
+    status: calStatus,
+    linkedCount: calCurrent,
+    totalCount: calTotal,
+    countLabel: `${calCurrent} of ${calTotal} current`,
+    gapSummary:
+      calGapItems.length === 0
+        ? 'All calibration certificates current and traceable'
+        : calGapItems.map((g) => g.label).join('; '),
+    gapItems: calGapItems,
+    evidenceWorkOrderIds: input.workOrders
+      .filter((w) => w.type === 'CALIBRATION')
+      .map((w) => w.id),
+    evidenceCalibrationIds: input.calibrations.map((c) => c.id),
+    evidenceCallLogIds: [],
+    lastCheckedAt: nowIso,
+  };
+
+  // 4. Breakdown Handling
+  const callEvals = input.callLogs.map((cl) => ({
+    call: cl,
+    sla: evaluateCallLogSla(cl.receivedAt, cl.priority, cl.status, cl.acknowledgedAt, nowMs),
+  }));
+  const delayedCalls = callEvals.filter(
+    ({ sla }) => sla.breached || sla.tier === 'WARNING_50'
+  );
+  const callTotal = input.callLogs.length;
+  const callsWithinSla = Math.max(0, callTotal - delayedCalls.length);
+  const callStatus: NabhReadinessArea['status'] =
+    callTotal > 0 && delayedCalls.length === 0
+      ? 'Ready'
+      : callEvals.filter(({ sla }) => sla.breached).length <= 2 && callsWithinSla > 0
+        ? 'Partial'
+        : 'Gap';
+  const areaBreakdown: NabhReadinessArea = {
+    id: 'nabh-breakdown',
+    key: 'breakdown_handling',
+    name: 'Breakdown Handling',
+    description: 'complaints logged, response time, repairs',
+    status: callStatus,
+    linkedCount: callsWithinSla,
+    totalCount: callTotal,
+    countLabel: `${callsWithinSla} of ${callTotal} within SLA`,
+    gapSummary:
+      delayedCalls.length === 0
+        ? 'All breakdown complaints acknowledged and handled within SLA targets'
+        : delayedCalls
+            .map(({ call, sla }) => {
+              const dev =
+                call.assetName ||
+                (call.assetId ? assetById.get(call.assetId)?.name : null) ||
+                call.assetFreeText ||
+                'Equipment';
+              return `${call.id} (${dev} — ${sla.breached ? 'SLA exceeded' : 'approaching SLA'})`;
+            })
+            .join(', '),
+    gapItems: delayedCalls.map(({ call, sla }) => {
+      const dev =
+        call.assetName ||
+        (call.assetId ? assetById.get(call.assetId)?.name : null) ||
+        call.assetFreeText ||
+        'Equipment';
+      return {
+        label: `${call.id} · ${dev} (${sla.breached ? 'SLA exceeded' : 'approaching SLA'})`,
+        linkPath: `/call-log/${call.id}`,
+      };
+    }),
+    evidenceWorkOrderIds: input.callLogs
+      .map((cl) => cl.linkedWorkOrderId)
+      .filter((id): id is string => Boolean(id)),
+    evidenceCalibrationIds: [],
+    evidenceCallLogIds: delayedCalls.map(({ call }) => call.id),
+    lastCheckedAt: nowIso,
+  };
+
+  // 5. Corrective and Preventive Action (CAPA)
+  const closedCriticalWos = input.workOrders.filter(
+    (w) => w.status === 'CLOSED' && (w.capaRequired || w.priority === 'CRITICAL')
+  );
+  const capaByWoId = new Map(input.capaRecords.map((c) => [c.workOrderId, c]));
+  const missingOrUnverifiedClosed = closedCriticalWos.filter((wo) => {
+    const c = capaByWoId.get(wo.id);
+    return !c || !c.rootCauseWhy1?.trim() || !c.correctiveAction?.trim() || c.actionStatus !== 'VERIFIED';
+  });
+  const unverifiedStandaloneCapas = input.capaRecords.filter(
+    (c) => c.actionStatus !== 'VERIFIED' || !c.rootCauseWhy1?.trim() || !c.correctiveAction?.trim()
+  );
+  const capaDenominator = Math.max(closedCriticalWos.length, input.capaRecords.length);
+  const verifiedCapasCount = Math.max(
+    0,
+    capaDenominator -
+      new Set([
+        ...missingOrUnverifiedClosed.map((w) => w.id),
+        ...unverifiedStandaloneCapas.map((c) => c.workOrderId),
+      ]).size
+  );
+  const capaGapWos = Array.from(
+    new Set([
+      ...missingOrUnverifiedClosed.map((w) => w.id),
+      ...unverifiedStandaloneCapas.map((c) => c.workOrderId),
+    ])
+  ).map((woId) => {
+    const wo = input.workOrders.find((w) => w.id === woId);
+    const dev = wo ? wo.assetName || assetById.get(wo.assetId)?.name || wo.assetId : woId;
+    return {
+      label: `${woId.toUpperCase()} (${dev})`,
+      linkPath: `/work-orders/${woId}`,
+    };
+  });
+  const capaStatus: NabhReadinessArea['status'] =
+    capaDenominator > 0 && capaGapWos.length === 0
+      ? 'Ready'
+      : verifiedCapasCount > 0
+        ? 'Partial'
+        : 'Gap';
+  const areaCapa: NabhReadinessArea = {
+    id: 'nabh-capa',
+    key: 'capa',
+    name: 'Corrective and Preventive Action (CAPA)',
+    description: 'root cause recorded and verified on critical repairs',
+    status: capaStatus,
+    linkedCount: verifiedCapasCount,
+    totalCount: capaDenominator,
+    countLabel: `${verifiedCapasCount} of ${capaDenominator} verified`,
+    gapSummary:
+      capaGapWos.length === 0
+        ? 'Root cause and effectiveness verification recorded on all closed critical repairs'
+        : `CAPA verification pending on ${capaGapWos.map((g) => g.label).join(', ')}`,
+    gapItems: capaGapWos,
+    evidenceWorkOrderIds: closedCriticalWos.map((w) => w.id),
+    evidenceCalibrationIds: [],
+    evidenceCallLogIds: [],
+    lastCheckedAt: nowIso,
+  };
+
+  // 6. Staff Competency
+  const qualifiedStaff = input.staffMembers.filter((s) => Boolean(s.qualification && s.qualification.trim()));
+  const staffMissing = input.staffMembers.filter((s) => !s.qualification || !s.qualification.trim());
+  const staffTotal = input.staffMembers.length;
+  const staffLinked = qualifiedStaff.length;
+  const staffStatus: NabhReadinessArea['status'] =
+    staffTotal > 0 && staffMissing.length === 0 ? 'Ready' : staffLinked > 0 ? 'Partial' : 'Gap';
+  const areaStaff: NabhReadinessArea = {
+    id: 'nabh-staff',
+    key: 'staff_competency',
+    name: 'Staff Competency',
+    description: 'technician qualifications on record',
+    status: staffStatus,
+    linkedCount: staffLinked,
+    totalCount: staffTotal,
+    countLabel: `${staffLinked} of ${staffTotal} on record`,
+    gapSummary:
+      staffMissing.length === 0
+        ? 'All active biomedical engineers and calibration specialists have documented credentials'
+        : `Missing qualification record for ${staffMissing.map((s) => s.name).join(', ')}`,
+    gapItems: staffMissing.map((s) => ({
+      label: s.name,
+      linkPath: '/compliance/binder',
+    })),
+    evidenceWorkOrderIds: [],
+    evidenceCalibrationIds: [],
+    evidenceCallLogIds: [],
+    lastCheckedAt: nowIso,
+  };
+
+  const areas = [areaInventory, areaPm, areaCalibration, areaBreakdown, areaCapa, areaStaff];
+  const readyCount = areas.filter((a) => a.status === 'Ready').length;
+  const partialCount = areas.filter((a) => a.status === 'Partial').length;
+  const gapCount = areas.filter((a) => a.status === 'Gap').length;
+
+  return {
+    standardLabel: NABH_STANDARD_TITLE,
+    indicatorTitle: NABH_INDICATOR_TITLE,
+    indicatorNote: NABH_INDICATOR_NOTE,
+    disclaimer: NABH_DISCLAIMER,
+    readyCount,
+    partialCount,
+    gapCount,
+    totalAreas: areas.length,
+    areas,
   };
 }
 

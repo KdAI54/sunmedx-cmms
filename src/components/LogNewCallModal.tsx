@@ -23,6 +23,7 @@ import type {
   WorkOrder,
 } from '../types/cmms';
 import { deriveCallPriorityFromCriticality } from '../utils/cmmsRules';
+import { formatIstDate } from '../utils/istDate';
 
 const CHANNELS: CallChannel[] = ['Phone', 'WhatsApp', 'Walk-in', 'QR Scan', 'Email'];
 
@@ -298,10 +299,10 @@ export const LogNewCallModal: React.FC<{
     const blockedCal = assetContext?.calibrations.find((c) => c.isClinicallyBlocked);
     const overduePm = assetContext?.pmSchedules.find((p) => p.status === 'OVERDUE');
     if (blockedCal) {
-      return `Calibration failed (${blockedCal.protocolId} on ${blockedCal.performedAt.slice(0, 10)}) — ${blockedCal.postReading} ${blockedCal.unit} outside [${blockedCal.toleranceMin}–${blockedCal.toleranceMax}].`;
+      return `Calibration failed (${blockedCal.protocolId} on ${formatIstDate(blockedCal.performedAt)}) — ${blockedCal.postReading} ${blockedCal.unit} outside [${blockedCal.toleranceMin}–${blockedCal.toleranceMax}].`;
     }
     if (overduePm) {
-      return `Overdue Preventive Maintenance (${overduePm.checklistTemplateId} due ${overduePm.nextDueAt.slice(0, 10)}).`;
+      return `Overdue Preventive Maintenance (${overduePm.checklistTemplateId} due ${formatIstDate(overduePm.nextDueAt)}).`;
     }
     return 'Device is flagged Clinically Blocked out of clinical service pending biomedical clearance.';
   }, [selectedAsset, assetContext]);

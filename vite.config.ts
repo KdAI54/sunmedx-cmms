@@ -56,7 +56,12 @@ export default defineConfig(() => {
         },
       }),
     ],
+    esbuild: {
+      legalComments: 'none' as const,
+      drop: ['debugger'] as ('debugger' | 'console')[],
+    },
     build: {
+      sourcemap: false,
       rolldownOptions: {
         output: {
           codeSplitting: {

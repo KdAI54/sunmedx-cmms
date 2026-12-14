@@ -35,6 +35,7 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import type { CallLogListResponse, CmmsModuleKey, NotificationItem, UserRole } from '../types/cmms';
+import { formatIstDateTime } from '../utils/istDate';
 import { MobileDelayedInstallPrompt, OfflineIndicator, PWAInstallButton } from './PWAInstallBanner';
 import { SunMedXLogo } from './SunMedXLogo';
 
@@ -46,6 +47,7 @@ interface NavGroup {
     icon: React.ComponentType<{ className?: string }>;
     roles: UserRole[];
     moduleKey?: CmmsModuleKey;
+    hideInDemo?: boolean;
   }>;
 }
 
@@ -116,7 +118,7 @@ const HOSPITAL_NAV_GROUPS: NavGroup[] = [
       },
       {
         path: '/reports',
-        label: 'Scheduled Reports',
+        label: 'KPI Reports',
         icon: FileText,
         roles: ['BME_HEAD', 'HOSPITAL_ADMIN', 'SUPER_ADMIN'],
       },
@@ -180,14 +182,14 @@ const HOSPITAL_NAV_GROUPS: NavGroup[] = [
       },
       {
         path: '/compliance',
-        label: 'Compliance',
+        label: 'Accreditation Readiness',
         icon: ShieldCheck,
         roles: ['BME_HEAD', 'HOSPITAL_ADMIN', 'SUPER_ADMIN'],
         moduleKey: 'COMPLIANCE',
       },
       {
         path: '/compliance/binder',
-        label: 'Audit Binder',
+        label: 'NABH Evidence Pack',
         icon: Award,
         roles: ['BME_HEAD', 'HOSPITAL_ADMIN', 'SUPER_ADMIN'],
         moduleKey: 'COMPLIANCE',
@@ -202,6 +204,7 @@ const HOSPITAL_NAV_GROUPS: NavGroup[] = [
         label: 'User Access',
         icon: Users,
         roles: ['SUPER_ADMIN', 'BME_HEAD'],
+        hideInDemo: true,
       },
       {
         path: '/api-docs',
@@ -209,6 +212,7 @@ const HOSPITAL_NAV_GROUPS: NavGroup[] = [
         icon: Code2,
         roles: ALL_ROLES,
         moduleKey: 'API_DOCS',
+        hideInDemo: true,
       },
     ],
   },
@@ -538,7 +542,12 @@ export const AppLayout: React.FC<{ children: React.ReactNode }> = ({ children })
                   {activeBranding?.brandName || 'SunMedX Flagship Medical Center'}
                 </p>
                 <p className="mt-0.5 font-mono text-[10px] text-[#FBBF24]">
-                  {activeBranding?.customDomain || 'SMX-MUM-01 · Mumbai'}
+                  {activeBranding?.customDomain &&
+                  !/^(cmms\.sunmedx-flagship\.org|demo\.sunmedx\.sbs|https:\/\/demo\.sunmedx\.sbs\/?)$/i.test(
+                    activeBranding.customDomain
+                  )
+                    ? activeBranding.customDomain
+                    : 'SMX-MUM-01 · Mumbai'}
                 </p>
               </>
             )}
@@ -550,6 +559,7 @@ export const AppLayout: React.FC<{ children: React.ReactNode }> = ({ children })
           {navGroups.map((group) => {
             const visibleItems = group.items.filter((item) => {
               if (!user || !item.roles.includes(user.role)) return false;
+              if (item.hideInDemo && showDemoBanner) return false;
               if (!isSuperAdminConsole && item.moduleKey && activeBranding?.enabledModules?.length) {
                 return activeBranding.enabledModules.includes(item.moduleKey);
               }
@@ -655,8 +665,16 @@ export const AppLayout: React.FC<{ children: React.ReactNode }> = ({ children })
               </span>
               <span aria-hidden="true" className="text-indigo-300/60">·</span>
               <span className="text-indigo-100">
-                Sample data shown for demonstration only — not real clinical records and no patient information is involved.
+                Sample data resets daily at 00:00 IST — not real clinical records and no patient information is involved.
               </span>
+              {user?.expiresAt && (
+                <>
+                  <span aria-hidden="true" className="text-indigo-300/60">·</span>
+                  <span className="font-mono text-[11px] text-[#FBBF24]">
+                    Demo expires {formatIstDateTime(user.expiresAt)}
+                  </span>
+                </>
+              )}
             </div>
             <div className="flex items-center gap-2 shrink-0">
               {previewClient && user?.role === 'SUPER_ADMIN' && (
@@ -802,7 +820,7 @@ export const AppLayout: React.FC<{ children: React.ReactNode }> = ({ children })
                               {n.severity} · {n.channel}
                             </span>
                             <span className="font-mono text-slate-400">
-                              {new Date(n.createdAt).toLocaleDateString()}
+                              {formatIstDateTime(n.createdAt)}
                             </span>
                           </div>
                           <p className="mt-0.5 text-xs font-semibold text-slate-900 dark:text-slate-100">
@@ -888,8 +906,8 @@ export const AppLayout: React.FC<{ children: React.ReactNode }> = ({ children })
                     { label: 'Preventive Maintenance Schedules', path: '/pm' },
                     { label: 'Calibration & Metrology Lab', path: '/calibration' },
                     { label: 'AMC/CMC Vendor Contracts', path: '/contracts' },
-                    { label: 'Accreditation Audit Binder', path: '/compliance/binder' },
-                    { label: 'OpenAPI 3.0 Explorer', path: '/api-docs' },
+                    { label: 'NABH Evidence Pack', path: '/compliance/binder' },
+                    ...(!showDemoBanner ? [{ label: 'OpenAPI 3.0 Explorer', path: '/api-docs' }] : []),
                   ].map((item) => (
                     <button
                       key={item.path}

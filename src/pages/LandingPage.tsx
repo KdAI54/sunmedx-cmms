@@ -19,6 +19,7 @@ import heroClinicalWebp from '../assets/images/hero_clinical_bme.webp';
 import { LegalModal, type LegalDocType } from '../components/LegalModal';
 import { SunMedXLogo } from '../components/SunMedXLogo';
 import { useAuth } from '../context/AuthContext';
+import { formatIstDateTime } from '../utils/istDate';
 
 interface LandingPageProps {
   initialLegalDoc?: LegalDocType;
@@ -32,6 +33,8 @@ interface DemoRequestResponse {
     email: string;
     password: string;
     role: string;
+    expiresAt?: string;
+    emailDispatched?: boolean;
   };
 }
 
@@ -39,7 +42,7 @@ const ROLE_OPTIONS = [
   { value: 'BME_HEAD', label: 'Biomedical Engineering Head / Director' },
   { value: 'BIOMEDICAL_ENGINEER', label: 'Senior Biomedical Engineer / Technician' },
   { value: 'HOSPITAL_ADMIN', label: 'Hospital / Medical Superintendent' },
-  { value: 'QUALITY_COMPLIANCE', label: 'Quality & NABH / JCI Accreditation Lead' },
+  { value: 'QUALITY_COMPLIANCE', label: 'Quality & NABH Accreditation Lead' },
   { value: 'CLINICAL_OPS', label: 'ICU / OT Clinical Operations Lead' },
   { value: 'VENDOR_PARTNER', label: 'OEM / AMC / CMC Service Partner' },
   { value: 'IT_SECURITY', label: 'Healthcare IT & Information Security' },
@@ -60,8 +63,8 @@ const CONSULTATION_OPTIONS = [
   },
   {
     value: 'AUDIT_WALKTHROUGH',
-    title: 'NABH / JCI Audit Brief',
-    detail: 'Clause mapping & evidence binder review',
+    title: 'NABH Readiness Brief',
+    detail: 'Medical equipment mapping & NABH Evidence Pack review',
   },
   {
     value: 'SECURITY_REVIEW',
@@ -76,7 +79,7 @@ const CONSULTATION_OPTIONS = [
 ];
 
 const MODULE_OPTIONS = [
-  { id: 'NABH_JCI_AUDIT', label: 'NABH / JCI Audit Readiness Binder' },
+  { id: 'NABH_JCI_AUDIT', label: 'NABH Accreditation Readiness & Evidence Pack' },
   { id: 'PREDICTIVE_PM', label: 'Multi-Condition Predictive PM' },
   { id: 'CALIBRATION_LOCKOUT', label: 'NABL Calibration & Clinical Lockout' },
   { id: 'CAPA_WORK_ORDERS', label: '5-Why CAPA & SLA Work Orders' },
@@ -94,7 +97,7 @@ const CAPABILITIES = [
   {
     num: '02.',
     title: 'Calibration Traceability & Clinical Lockout',
-    body: 'Automatically quarantine out-of-tolerance or overdue life-support equipment before unsafe bedside use, linked directly to NABL ISO/IEC 17025 certificates.',
+    body: 'Automatically quarantine out-of-tolerance or overdue life-support equipment before unsafe bedside use, linked directly to NABL traceable calibration certificates.',
     detail: 'Zero uncalibrated deployment · Immediate BME alerts',
   },
   {
@@ -113,28 +116,28 @@ const CAPABILITIES = [
 
 const COMPLIANCE_MATRIX = [
   {
-    standard: 'NABH 5th Ed.',
-    clause: 'FMS.3.7 & FMS.3.8',
-    control: 'Preventive maintenance execution logs, NABL traceable calibration certificates, and real-time clinical lockout tags.',
-    artifact: '12-Month PM & Calibration Binder',
+    standard: 'NABH 6th Edition',
+    area: 'Equipment Inventory & Preventive Maintenance',
+    control: 'Every device registered with risk scoring, preventive maintenance schedules completed on time, and digital technician sign-off certificates.',
+    artifact: 'Equipment Register & PM Completion Log',
   },
   {
-    standard: 'JCI 8th Ed.',
-    clause: 'FMS.4 & FMS.8.1',
-    control: 'High-risk life-support inventory scoring, scheduled safety testing, and documented interim risk measures.',
-    artifact: 'Life-Safety Risk Register',
+    standard: 'NABH 6th Edition',
+    area: 'Calibration & Clinical Lockout',
+    control: 'Current, NABL traceable calibration certificates with automated clinical lockout of failed or overdue units.',
+    artifact: 'Calibration & Lockout Evidence Pack',
   },
   {
-    standard: 'TJC',
-    clause: 'EC.02.04.03',
-    control: '100% completion verification on high-risk life-support devices including defibrillator discharge & ventilator flow checks.',
-    artifact: 'Signed Work Order Audit Trail',
+    standard: 'NABH 6th Edition',
+    area: 'Breakdown Handling & CAPA',
+    control: 'Every breakdown call logged with IST SLA response timers, corrective work orders, and verified 5-Why CAPA on critical repairs.',
+    artifact: 'Breakdown Register & CAPA Records',
   },
   {
-    standard: 'CDSCO MDR',
-    clause: 'Rule 41 & Registry',
-    control: 'IEC 60601 electrical leakage verification logs paired with UMDNS/ECRI model serial traceability.',
-    artifact: 'Medical Device Compliance Ledger',
+    standard: 'NABH 6th Edition',
+    area: 'Staff Competency & Electrical Safety',
+    control: 'Technician qualifications on record alongside protective earth and electrical leakage verification logs.',
+    artifact: 'Staff Qualification & Safety Ledger',
   },
 ];
 
@@ -289,7 +292,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({ initialLegalDoc = null
               }}
               className="whitespace-nowrap shrink-0 text-sm font-semibold text-slate-600 transition-colors hover:text-[#211D70] dark:text-slate-300 dark:hover:text-white"
             >
-              Compliance
+              Accreditation Readiness
             </a>
             <a
               href="#book-demo"
@@ -354,7 +357,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({ initialLegalDoc = null
             </div>
 
             <p className="mt-7 font-mono text-xs tracking-wide text-indigo-200/90">
-              NABH 5th Ed. · JCI FMS.4 · TJC EC.02 · CDSCO MDR 2017 · ISO/IEC 17025
+              NABH 6th Edition, Facility Management & Safety (medical equipment) · NABL Traceable Metrology
             </p>
           </div>
 
@@ -411,10 +414,10 @@ export const LandingPage: React.FC<LandingPageProps> = ({ initialLegalDoc = null
             </div>
             <div className="px-4 py-5 sm:px-6">
               <div className="font-mono text-2xl font-bold tabular-nums text-white sm:text-3xl">
-                4 Standards
+                6 Areas
               </div>
               <div className="mt-1 text-xs font-medium text-indigo-200">
-                NABH · JCI · TJC · CDSCO Mapped
+                NABH 6th Edition Equipment Readiness
               </div>
             </div>
             <div className="px-4 py-5 sm:px-6">
@@ -490,7 +493,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({ initialLegalDoc = null
                 <div className="flex h-full flex-col items-center justify-center p-6 text-center text-white">
                   <ShieldCheck className="h-10 w-10 text-[#FBBF24]" />
                   <p className="mt-3 font-display text-base font-bold">
-                    ISO/IEC 17025 Metrology Traceability
+                    NABL Traceable Metrology
                   </p>
                 </div>
               )}
@@ -522,17 +525,17 @@ export const LandingPage: React.FC<LandingPageProps> = ({ initialLegalDoc = null
           <div className="flex flex-col justify-between gap-4 md:flex-row md:items-end">
             <div className="max-w-2xl">
               <p className="font-mono text-xs font-semibold uppercase tracking-[0.16em] text-[#D9232E]">
-                Audit-Ready Documentation
+                NABH Preparation Documentation
               </p>
               <h2
                 className="mt-2 font-display text-3xl font-bold tracking-tight text-[#211D70] dark:text-white"
                 style={{ textWrap: 'balance' }}
               >
-                Inspection clauses mapped directly to digital evidence
+                Accreditation readiness mapped directly to live evidence
               </h2>
             </div>
             <p className="text-sm text-slate-600 dark:text-slate-400">
-              Export clause-indexed compliance binders in minutes before assessor visits.
+              Export structured NABH Evidence Packs in minutes before hospital assessor visits.
             </p>
           </div>
 
@@ -541,10 +544,10 @@ export const LandingPage: React.FC<LandingPageProps> = ({ initialLegalDoc = null
               <thead>
                 <tr className="bg-[#211D70] text-white">
                   <th className="px-5 py-3.5 font-display text-xs font-bold uppercase tracking-wider">
-                    Standard
+                    Framework
                   </th>
                   <th className="px-5 py-3.5 font-display text-xs font-bold uppercase tracking-wider">
-                    Clause Scope
+                    Readiness Area
                   </th>
                   <th className="px-5 py-3.5 font-display text-xs font-bold uppercase tracking-wider">
                     Automated System Control
@@ -557,14 +560,14 @@ export const LandingPage: React.FC<LandingPageProps> = ({ initialLegalDoc = null
               <tbody className="divide-y divide-[#E1E3EA] bg-white dark:divide-[#24284A] dark:bg-[#0D1025]">
                 {COMPLIANCE_MATRIX.map((row) => (
                   <tr
-                    key={row.standard}
+                    key={row.area}
                     className="transition-colors hover:bg-[#F7F8FC] dark:hover:bg-[#141836]"
                   >
                     <td className="px-5 py-4 font-display font-bold text-[#211D70] dark:text-white whitespace-nowrap">
                       {row.standard}
                     </td>
                     <td className="px-5 py-4 font-mono text-xs font-semibold text-[#D9232E] whitespace-nowrap">
-                      {row.clause}
+                      {row.area}
                     </td>
                     <td className="px-5 py-4 text-slate-600 dark:text-slate-300">{row.control}</td>
                     <td className="px-5 py-4 font-mono text-xs font-medium text-[#1A1759] dark:text-indigo-200 whitespace-nowrap">
@@ -718,10 +721,21 @@ export const LandingPage: React.FC<LandingPageProps> = ({ initialLegalDoc = null
                               {confirmation.demoCredentials.role}
                             </span>
                           </div>
+                          {confirmation.demoCredentials.expiresAt && (
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="text-slate-600 dark:text-slate-400">Access Expires (24h)</span>
+                              <span className="font-mono text-[11px] font-semibold text-amber-700 dark:text-[#FBBF24]">
+                                {formatIstDateTime(confirmation.demoCredentials.expiresAt, true)}
+                              </span>
+                            </div>
+                          )}
                         </div>
 
                         <p className="mt-3 text-[11px] leading-relaxed text-slate-600 dark:text-slate-400">
-                          Copy these credentials now—for security, the sign-in form is not pre-filled and this password will not be shown again. Sample data only, with no real clinical or patient records.
+                          {confirmation.demoCredentials.emailDispatched
+                            ? `A copy of these credentials has also been sent to ${workEmail}. `
+                            : ''}
+                          Copy these credentials now—for security, the sign-in form is not pre-filled and this password will not be shown again. Sample data resets daily at 00:00 IST with no real clinical or patient records.
                         </p>
                       </div>
                     )}
@@ -1060,7 +1074,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({ initialLegalDoc = null
           </div>
 
           <div className="mt-6 flex flex-col justify-between gap-4 text-xs text-indigo-200/75 sm:flex-row sm:items-center">
-            <p>© {new Date().getFullYear()} SunMedX Biomedical Systems · NABH · JCI · TJC · CDSCO</p>
+            <p>© {new Date().getFullYear()} SunMedX Biomedical Systems · NABH 6th Edition, Facility Management & Safety (medical equipment)</p>
 
             <div className="flex flex-wrap items-center gap-5">
               <button

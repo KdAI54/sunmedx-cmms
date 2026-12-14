@@ -1,5 +1,6 @@
 import type { CallLog } from '../types/cmms';
 import { formatCallResponseDuration } from './cmmsRules';
+import { formatIstDate, formatIstDateTime } from './istDate';
 
 export async function buildCallLogRegisterPdf(
   calls: CallLog[],
@@ -11,7 +12,9 @@ export async function buildCallLogRegisterPdf(
   const pageHeight = doc.internal.pageSize.getHeight();
   const margin = 32;
   const contentWidth = pageWidth - margin * 2;
-  const todayStr = new Date().toISOString().slice(0, 10);
+  const nowIso = new Date().toISOString();
+  const todayDateIst = formatIstDate(nowIso);
+  const generatedIst = formatIstDateTime(nowIso, true);
 
   let pageNumber = 1;
   const addFooter = () => {
@@ -19,7 +22,7 @@ export async function buildCallLogRegisterPdf(
     doc.setFontSize(8);
     doc.setTextColor(100, 116, 139);
     doc.text(
-      `NABH 5th Ed. Breakdown & Complaint Register · ${hospitalName} · Generated ${todayStr}`,
+      `NABH 6th Edition, Facility Management & Safety (medical equipment) · Breakdown & Complaint Register · ${hospitalName} · Generated ${generatedIst}`,
       margin,
       pageHeight - 18
     );
@@ -35,7 +38,7 @@ export async function buildCallLogRegisterPdf(
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(9);
   doc.setTextColor(251, 191, 36);
-  doc.text('SUNMEDX CLINICAL ASSET GOVERNANCE · NABH FMS.4 COMPLAINT REGISTER', margin, 26);
+  doc.text('SUNMEDX CLINICAL ASSET GOVERNANCE · NABH BREAKDOWN COMPLAINT REGISTER', margin, 26);
 
   doc.setFontSize(16);
   doc.setTextColor(255, 255, 255);
@@ -44,7 +47,7 @@ export async function buildCallLogRegisterPdf(
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(9);
   doc.setTextColor(224, 231, 255);
-  doc.text(`${hospitalName}  ·  Export Date: ${todayStr}  ·  Records: ${calls.length}`, margin, 64);
+  doc.text(`${hospitalName}  ·  Exported: ${generatedIst}  ·  Records: ${calls.length}`, margin, 64);
 
   // Summary strip
   const acked = calls.filter((c) => c.responseTimeMinutes != null);
@@ -107,10 +110,7 @@ export async function buildCallLogRegisterPdf(
     doc.text('No complaint records match the selected register filters.', margin + 8, y + 18);
   } else {
     calls.forEach((cl, rowIdx) => {
-      const receivedDate = new Date(cl.receivedAt);
-      const dateText = Number.isNaN(receivedDate.getTime())
-        ? cl.receivedAt.slice(0, 16)
-        : `${receivedDate.toISOString().slice(0, 10)}\n${receivedDate.toTimeString().slice(0, 5)}`;
+      const dateText = formatIstDateTime(cl.receivedAt, true).replace(', ', '\n');
 
       const deviceText = cl.assetName
         ? `${cl.assetName}${cl.assetSerial ? `\nSN: ${cl.assetSerial}` : ''}`
@@ -133,7 +133,11 @@ export async function buildCallLogRegisterPdf(
         `[${cl.priority} · ${cl.complaintCategory}]\n${cl.complaintDescription}`,
         actionText,
         cl.linkedWorkOrderId ? cl.linkedWorkOrderId.toUpperCase() : '—',
-        cl.closedAt ? cl.closedAt.slice(0, 10) : cl.status === 'Closed' ? cl.updatedAt.slice(0, 10) : 'Open',
+        cl.closedAt
+          ? `${formatIstDate(cl.closedAt)} IST`
+          : cl.status === 'Closed'
+            ? `${formatIstDate(cl.updatedAt)} IST`
+            : 'Open',
       ];
 
       const wrappedCells = row.map((cell, idx) =>
@@ -174,7 +178,7 @@ export async function buildCallLogRegisterPdf(
 
   addFooter();
 
-  const fileName = `SunMedX_NABH_Call_Complaint_Register_${todayStr}.pdf`;
+  const fileName = `SunMedX_NABH_Call_Complaint_Register_${todayDateIst}.pdf`;
   doc.save(fileName);
   return fileName;
 }

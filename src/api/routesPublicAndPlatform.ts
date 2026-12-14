@@ -1,6 +1,7 @@
 import { Hono } from 'hono';
 import { openApiSpec } from '../server/openapi.ts';
 import { ensureD1Bootstrap, initializeD1Database } from '../db/initSql.ts';
+import { ensureDailyDemoResetAsync } from '../db/seedData.ts';
 import type {
   AuthUserTenantBranding,
   CmmsModuleKey,
@@ -48,14 +49,21 @@ import {
   slugifyBrand,
 } from './mappers.ts';
 import {
+  checkDbRateLimitAsync,
   createRateLimiter,
+  getClientIp,
+  isRateLimitedOnlyAsync,
+  recordRateLimitHitAsync,
   requireAuthMiddleware,
   requireRoleMiddleware,
+  resetDbRateLimitAsync,
 } from './middleware.ts';
 import {
   createGatewayCheckoutSessionEnv,
   createNotificationAsync,
   isLeadEmailConfiguredEnv,
+  isOutboundMailConfiguredEnv,
+  sendDemoCredentialsEmailEnv,
   sendLeadAlertEmailEnv,
 } from './services.ts';
 import type { ApiContextVars, DbClient } from './types.ts';
@@ -106,27 +114,42 @@ export function registerPublicAndPlatformRoutes(
   api: Hono<{ Variables: ApiContextVars }>,
   options: PublicPlatformOptions = {}
 ) {
-  const authRateLimiter = createRateLimiter('auth', 15, 15 * 60 * 1000);
+  const authRateLimiter = createRateLimiter('auth', 10, 15 * 60 * 1000);
   const demoRateLimiter = createRateLimiter('demo', 10, 15 * 60 * 1000);
 
   // Health & OpenAPI
   api.get('/health', async (c) => {
     const db = c.get('db');
-    const store = c.get('store');
     const env = c.get('env');
     await db.get(`SELECT 1 as ok`);
     return c.json({
       ok: true,
-      runtime: env.RUNTIME_KIND || 'cloudflare',
       db: 'connected',
-      r2: store.isConfigured,
       emailConfigured: isLeadEmailConfiguredEnv(env),
     });
   });
 
-  api.get('/openapi.json', (c) => c.json(openApiSpec));
+  api.get('/openapi.json', requireAuthMiddleware, (c) => {
+    const user = c.get('user');
+    if (user?.isDemo) {
+      return c.json({ error: 'API Explorer is disabled in demo preview mode.' }, 403);
+    }
+    if (user?.role === 'SUPER_ADMIN') {
+      return c.json(openApiSpec);
+    }
+    const restrictedPrefixes = ['/auth/bootstrap', '/admin/', '/demo-requests', '/platform/', '/webhooks/', '/users'];
+    const filteredPaths = Object.fromEntries(
+      Object.entries(openApiSpec.paths).filter(
+        ([path]) => !restrictedPrefixes.some((prefix) => path.startsWith(prefix))
+      )
+    );
+    return c.json({
+      ...openApiSpec,
+      paths: filteredPaths,
+    });
+  });
 
-  api.all('/init-db', async (c) => {
+  api.all('/init-db', requireAuthMiddleware, requireRoleMiddleware('SUPER_ADMIN'), async (c) => {
     const env = c.get('env');
     const db = c.get('db');
     if (env.DB) {
@@ -140,7 +163,6 @@ export function registerPublicAndPlatformRoutes(
           statementsExecuted: res.count,
           usersCount: users?.count ?? 0,
           assetsCount: assets?.count ?? 0,
-          superAdmin: 'krishnadigitalai@gmail.com',
         });
       } catch (err) {
         return c.json(
@@ -157,38 +179,23 @@ export function registerPublicAndPlatformRoutes(
     return c.json({
       ok: true,
       message: 'Database is active and ready',
-      runtime: env.RUNTIME_KIND || 'node',
       usersCount: users?.count ?? 0,
       assetsCount: assets?.count ?? 0,
-      superAdmin: 'krishnadigitalai@gmail.com',
     });
   });
 
   api.get('/db-status', async (c) => {
     const db = c.get('db');
-    const env = c.get('env');
     try {
-      const users = await db.get<{ count: number }>(`SELECT count(*) as count FROM users`).catch(() => null);
-      const assets = await db.get<{ count: number }>(`SELECT count(*) as count FROM assets`).catch(() => null);
       const claimed = await db
         .get<{ value: string }>(`SELECT value FROM app_config WHERE key = 'workspace_claimed'`)
         .catch(() => null);
       return c.json({
         ok: true,
-        runtime: env.RUNTIME_KIND || 'cloudflare',
-        tablesExist: Boolean(users),
-        usersCount: users?.count ?? 0,
-        assetsCount: assets?.count ?? 0,
         bootstrapped: claimed?.value === '1',
       });
-    } catch (err) {
-      return c.json(
-        {
-          ok: false,
-          error: err instanceof Error ? err.message : String(err),
-        },
-        500
-      );
+    } catch {
+      return c.json({ ok: false }, 500);
     }
   });
 
@@ -258,6 +265,7 @@ export function registerPublicAndPlatformRoutes(
   api.get('/auth/status', async (c) => {
     const db = c.get('db');
     const env = c.get('env');
+    await ensureDailyDemoResetAsync(db).catch(() => undefined);
     let claimedRow: { value: string } | undefined = undefined;
     try {
       claimedRow = await db.get<{ value: string }>(
@@ -394,9 +402,20 @@ export function registerPublicAndPlatformRoutes(
     return c.json({ token, user: userPayload, tenantBranding }, 201);
   });
 
-  api.post('/auth/login', authRateLimiter, async (c) => {
+  api.post('/auth/login', async (c) => {
     const db = c.get('db');
     const env = c.get('env');
+    const clientIp = getClientIp(c);
+
+    const ipLimit = await checkDbRateLimitAsync(db, `auth-ip:${clientIp}`, 10, 15 * 60 * 1000);
+    if (!ipLimit.allowed) {
+      c.header('Retry-After', String(ipLimit.retryAfterSec));
+      return c.json(
+        { error: 'Too many login attempts from this network. Please try again in a few minutes.' },
+        429
+      );
+    }
+
     const { email, password } = (await c.req.json().catch(() => ({}))) as {
       email?: string;
       password?: string;
@@ -406,6 +425,16 @@ export function registerPublicAndPlatformRoutes(
     }
 
     const cleanEmail = email.trim().toLowerCase();
+    const failBucketKey = `auth-fail:${clientIp}:${cleanEmail}`;
+    const failLimit = await isRateLimitedOnlyAsync(db, failBucketKey, 5);
+    if (failLimit.limited) {
+      c.header('Retry-After', String(failLimit.retryAfterSec));
+      return c.json(
+        { error: 'Too many failed login attempts. Please wait 15 minutes before trying again.' },
+        429
+      );
+    }
+
     let userRow:
       | {
           id: string;
@@ -417,6 +446,7 @@ export function registerPublicAndPlatformRoutes(
           vendor_id: string | null;
           active: number;
           is_demo?: number;
+          expires_at?: string | null;
         }
       | undefined = undefined;
 
@@ -431,8 +461,9 @@ export function registerPublicAndPlatformRoutes(
         vendor_id: string | null;
         active: number;
         is_demo?: number;
+        expires_at?: string | null;
       }>(
-        `SELECT id, email, name, role, password_hash, department_id, vendor_id, active, is_demo
+        `SELECT id, email, name, role, password_hash, department_id, vendor_id, active, is_demo, expires_at
          FROM users WHERE lower(email) = lower(?) AND active = 1`,
         [cleanEmail]
       );
@@ -451,8 +482,9 @@ export function registerPublicAndPlatformRoutes(
             vendor_id: string | null;
             active: number;
             is_demo?: number;
+            expires_at?: string | null;
           }>(
-            `SELECT id, email, name, role, password_hash, department_id, vendor_id, active, is_demo
+            `SELECT id, email, name, role, password_hash, department_id, vendor_id, active, is_demo, expires_at
              FROM users WHERE lower(email) = lower(?) AND active = 1`,
             [cleanEmail]
           );
@@ -463,11 +495,27 @@ export function registerPublicAndPlatformRoutes(
     }
 
     if (!userRow) {
+      await recordRateLimitHitAsync(db, failBucketKey, 15 * 60 * 1000);
       return c.json({ error: 'Invalid credentials' }, 401);
     }
 
-    const envPasscode = env.SUNMEDX_ADMIN_PASSCODE?.trim();
     const isDemoAccount = Boolean(userRow.is_demo);
+    if (userRow.expires_at) {
+      const expMs = new Date(userRow.expires_at).getTime();
+      if (Number.isFinite(expMs) && expMs <= Date.now()) {
+        if (isDemoAccount) {
+          await db.run(`DELETE FROM users WHERE id = ?`, [userRow.id]).catch(() => undefined);
+        } else {
+          await db.run(`UPDATE users SET active = 0 WHERE id = ?`, [userRow.id]).catch(() => undefined);
+        }
+        return c.json(
+          { error: 'Your 24-hour demo access has expired. Please request a new demo.' },
+          401
+        );
+      }
+    }
+
+    const envPasscode = env.SUNMEDX_ADMIN_PASSCODE?.trim();
     let authenticated = false;
 
     if (userRow.password_hash) {
@@ -489,11 +537,18 @@ export function registerPublicAndPlatformRoutes(
     }
 
     if (!authenticated) {
+      await recordRateLimitHitAsync(db, failBucketKey, 15 * 60 * 1000);
       return c.json({ error: 'Invalid credentials' }, 401);
     }
 
+    await resetDbRateLimitAsync(db, failBucketKey);
+    if (isDemoAccount) {
+      await ensureDailyDemoResetAsync(db).catch(() => undefined);
+    }
+
     const sessionSecret = await resolveEffectiveSessionSecret(db, env.SESSION_SECRET);
-    const token = await signSessionTokenPortable(userRow.id, userRow.role, sessionSecret);
+    const maxExpMs = userRow.expires_at ? new Date(userRow.expires_at).getTime() : undefined;
+    const token = await signSessionTokenPortable(userRow.id, userRow.role, sessionSecret, maxExpMs);
     const userPayload = {
       id: userRow.id,
       email: userRow.email,
@@ -502,6 +557,7 @@ export function registerPublicAndPlatformRoutes(
       departmentId: userRow.department_id,
       vendorId: userRow.vendor_id,
       isDemo: isDemoAccount,
+      expiresAt: userRow.expires_at || null,
     };
     const tenantBranding = await resolveTenantBrandingForUserAsync(db, userPayload).catch(() => null);
     return c.json({ token, user: userPayload, tenantBranding });
@@ -551,6 +607,7 @@ export function registerPublicAndPlatformRoutes(
   api.post('/demo-requests', demoRateLimiter, async (c) => {
     const db = c.get('db');
     const env = c.get('env');
+    await ensureDailyDemoResetAsync(db).catch(() => undefined);
     const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
 
     if (typeof body.website === 'string' && body.website.trim().length > 0) {
@@ -601,14 +658,18 @@ export function registerPublicAndPlatformRoutes(
     }
 
     const id = randomId('demo', 8);
-    const nowIso = new Date().toISOString();
-    const configured = isLeadEmailConfiguredEnv(env);
-    const initialEmailStatus: EmailAlertStatus = configured ? 'PENDING' : 'SKIPPED_UNCONFIGURED';
-    const initialEmailError = configured
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const leadConfigured = isLeadEmailConfiguredEnv(env);
+    const mailConfigured = isOutboundMailConfiguredEnv(env);
+    const initialEmailStatus: EmailAlertStatus = leadConfigured ? 'PENDING' : 'SKIPPED_UNCONFIGURED';
+    const initialEmailError = leadConfigured
       ? ''
       : 'Set BREVO_API_KEY (with verified LEAD_ALERT_FROM_EMAIL) or RESEND_API_KEY, plus LEAD_ALERT_TO_EMAIL, on the server to enable instant email alerts.';
 
-    let demoCredentials: { email: string; password: string; role: UserRole } | undefined;
+    let demoCredentials:
+      | { email: string; password: string; role: UserRole; expiresAt: string }
+      | undefined;
     if (preferredContact === 'LIVE_DEMO') {
       const demoRole: UserRole =
         role === 'BIOMEDICAL_ENGINEER'
@@ -618,14 +679,26 @@ export function registerPublicAndPlatformRoutes(
           : role === 'BME_HEAD'
           ? 'BME_HEAD'
           : 'HOSPITAL_ADMIN';
-      const demoEmail = `demo-${id.slice(5)}-${randomHex(2)}@demo.sunmedx.org`;
+      let demoDomain = 'demo.sunmedx.sbs';
+      if (env.APP_URL && /^https?:\/\//i.test(env.APP_URL.trim())) {
+        try {
+          const parsedHost = new URL(env.APP_URL.trim()).hostname.toLowerCase();
+          if (parsedHost && parsedHost.includes('.') && !/^(localhost|127\.0\.0\.1)$/i.test(parsedHost)) {
+            demoDomain = parsedHost;
+          }
+        } catch {
+          // Keep default demo.sunmedx.sbs
+        }
+      }
+      const demoEmail = `demo-${id.slice(5)}-${randomHex(2)}@${demoDomain}`;
       const demoPassword = generateDemoPassword();
       const demoHash = await hashPasswordPortable(demoPassword);
       const demoUserId = randomId('usr-demo', 8);
+      const expiresAt = new Date(nowMs + 24 * 60 * 60 * 1000).toISOString();
 
       await db.run(
-        `INSERT INTO users (id, email, name, role, password_hash, department_id, vendor_id, active, is_demo, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1, ?)`,
+        `INSERT INTO users (id, email, name, role, password_hash, department_id, vendor_id, active, is_demo, expires_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?)`,
         [
           demoUserId,
           demoEmail,
@@ -634,10 +707,11 @@ export function registerPublicAndPlatformRoutes(
           demoHash,
           demoRole === 'BME_TECHNICIAN' ? 'dept-icu' : null,
           demoRole === 'VENDOR' ? 'vend-01' : null,
+          expiresAt,
           nowIso,
         ]
       );
-      demoCredentials = { email: demoEmail, password: demoPassword, role: demoRole };
+      demoCredentials = { email: demoEmail, password: demoPassword, role: demoRole, expiresAt };
     }
 
     await db.run(
@@ -671,7 +745,7 @@ export function registerPublicAndPlatformRoutes(
         id,
         fullName,
         demoCredentials
-          ? `Submitted live demo request and generated scoped demo account ${demoCredentials.email} (${demoCredentials.role}).`
+          ? `Submitted live demo request and generated 24-hour demo account ${demoCredentials.email} (${demoCredentials.role}).`
           : `Submitted ${preferredContact.replace(/_/g, ' ').toLowerCase()} inquiry from landing page.`,
         nowIso,
       ]
@@ -687,37 +761,83 @@ export function registerPublicAndPlatformRoutes(
       entityId: id,
     });
 
-    if (configured) {
-      const emailTask = sendLeadAlertEmailEnv(
-        {
-          id,
-          fullName,
-          workEmail,
-          phone,
-          organization,
-          role,
-          fleetSize,
-          preferredContact,
-          selectedOptions,
-          notes,
-          createdAt: nowIso,
-        },
-        env
-      ).then(async (result) => {
-        try {
-          await db.run(
-            `UPDATE demo_requests SET email_status = ?, email_error = ?, updated_at = ? WHERE id = ?`,
-            [result.status, result.error, new Date().toISOString(), id]
-          );
-        } catch (err) {
-          console.error('Failed to persist lead email status:', err);
-        }
-      });
+    const baseAppUrl =
+      env.APP_URL && /^https?:\/\//i.test(env.APP_URL.trim())
+        ? env.APP_URL.trim().replace(/\/+$/, '')
+        : 'https://demo.sunmedx.sbs';
 
+    const emailJobs: Promise<void>[] = [];
+    if (leadConfigured) {
+      emailJobs.push(
+        sendLeadAlertEmailEnv(
+          {
+            id,
+            fullName,
+            workEmail,
+            phone,
+            organization,
+            role,
+            fleetSize,
+            preferredContact,
+            selectedOptions,
+            notes,
+            createdAt: nowIso,
+          },
+          env
+        ).then(async (result) => {
+          try {
+            await db.run(
+              `UPDATE demo_requests SET email_status = ?, email_error = ?, updated_at = ? WHERE id = ?`,
+              [result.status, result.error, new Date().toISOString(), id]
+            );
+          } catch (err) {
+            console.error('Failed to persist lead email status:', err);
+          }
+        })
+      );
+    }
+
+    if (demoCredentials && mailConfigured) {
+      emailJobs.push(
+        sendDemoCredentialsEmailEnv(
+          {
+            fullName,
+            workEmail,
+            organization,
+            demoEmail: demoCredentials.email,
+            demoPassword: demoCredentials.password,
+            role: demoCredentials.role,
+            expiresAt: demoCredentials.expiresAt,
+            loginUrl: `${baseAppUrl}/login`,
+          },
+          env
+        ).then(async (credRes) => {
+          try {
+            await db.run(
+              `INSERT INTO demo_request_notes (id, demo_request_id, author_name, author_role, note_type, body, created_at)
+               VALUES (?, ?, 'System Mailer', 'SUPER_ADMIN', 'EMAIL_CREDENTIALS', ?, ?)`,
+              [
+                randomId('dnote', 8),
+                id,
+                credRes.status === 'SENT'
+                  ? `Demo login credentials emailed to visitor (${workEmail}).`
+                  : `Visitor credentials email status: ${credRes.status}${credRes.error ? ` (${credRes.error})` : ''}`,
+                new Date().toISOString(),
+              ]
+            );
+          } catch (err) {
+            console.error('Failed to log visitor credentials email status:', err);
+          }
+        })
+      );
+    }
+
+    if (emailJobs.length > 0) {
+      const combinedTask = Promise.allSettled(emailJobs).then(() => undefined);
       try {
-        c.executionCtx.waitUntil(emailTask);
+        c.executionCtx.waitUntil(combinedTask);
       } catch {
-        // Non-Worker execution (e.g. Node) lets background promise finish naturally
+        // Non-Worker execution (e.g. Node) lets background promises finish naturally
       }
     }
 
@@ -726,7 +846,15 @@ export function registerPublicAndPlatformRoutes(
         ok: true,
         referenceId: id.toUpperCase(),
         submittedAt: nowIso,
-        ...(demoCredentials ? { demoCredentials } : {}),
+        emailDispatched: Boolean(demoCredentials && mailConfigured),
+        ...(demoCredentials
+          ? {
+              demoCredentials: {
+                ...demoCredentials,
+                emailDispatched: Boolean(mailConfigured),
+              },
+            }
+          : {}),
       },
       201
     );

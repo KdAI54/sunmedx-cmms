@@ -35,10 +35,12 @@ import type {
   AccreditationStandard,
   Asset,
   Calibration,
+  NabhReadinessReport,
   PreventiveMaintenanceSchedule,
   ScheduledReport,
 } from '../types/cmms';
 import { downloadCsv } from '../utils/csvExport';
+import { formatIstDate } from '../utils/istDate';
 
 interface DepartmentStat {
   id: string;
@@ -147,6 +149,7 @@ interface DashboardKpis {
     AccreditationStandard,
     { score: number; compliant: number; total: number; gaps: number }
   >;
+  nabhReport?: NabhReadinessReport;
   recentActivity: RecentActivityItem[];
   vendorSummary: VendorStat[];
 }
@@ -173,7 +176,12 @@ function formatRelativeTime(iso: string): string {
 export const DashboardPage: React.FC<{ section: 'overview' | 'fleet' | 'technicians' | 'reports' }> = ({
   section,
 }) => {
-  const { apiFetch, navigate, user } = useAuth();
+  const { apiFetch, navigate, user, previewClient, activeBranding } = useAuth();
+  const isDemoMode = Boolean(
+    previewClient ||
+      user?.isDemo ||
+      (user?.role !== 'SUPER_ADMIN' && activeBranding?.clientId === 'client-flagship')
+  );
   const [kpis, setKpis] = useState<DashboardKpis | null>(null);
   const [reports, setReports] = useState<ScheduledReport[]>([]);
   const [loading, setLoading] = useState(true);
@@ -320,7 +328,7 @@ export const DashboardPage: React.FC<{ section: 'overview' | 'fleet' | 'technici
               className="inline-flex items-center gap-1.5 rounded-md border border-white/25 bg-white/10 px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-white/20 whitespace-nowrap"
             >
               <Award className="h-3.5 w-3.5 text-[#FBBF24]" />
-              Audit Binder
+              NABH Evidence Pack
             </button>
             <button
               type="button"
@@ -372,7 +380,9 @@ export const DashboardPage: React.FC<{ section: 'overview' | 'fleet' | 'technici
                 {kpis.capaStats.verifiedCapaCount} / {kpis.capaStats.totalCapaCount}
               </p>
               <p className="mt-0.5 text-[11px] text-indigo-200/80 tabular-nums">
-                {kpis.complianceScore}% accreditation readiness
+                {kpis.nabhReport
+                  ? `${kpis.nabhReport.readyCount}/${kpis.nabhReport.totalAreas} NABH areas ready`
+                  : 'NABH readiness tracking'}
               </p>
             </div>
           </div>
@@ -386,7 +396,7 @@ export const DashboardPage: React.FC<{ section: 'overview' | 'fleet' | 'technici
             { key: 'overview', path: '/dashboard', label: 'Console Overview' },
             { key: 'fleet', path: '/dashboard/fleet', label: 'Ageing Fleet' },
             { key: 'technicians', path: '/dashboard/technicians', label: 'Technician KPIs' },
-            { key: 'reports', path: '/reports', label: 'Scheduled Reports' },
+            { key: 'reports', path: '/reports', label: 'KPI Reports' },
           ].map((tab) => (
             <button
               key={tab.key}
@@ -403,15 +413,17 @@ export const DashboardPage: React.FC<{ section: 'overview' | 'fleet' | 'technici
           ))}
         </div>
 
-        <button
-          type="button"
-          onClick={() => navigate('/api-docs')}
-          className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#211D70] hover:text-[#D9232E] dark:text-indigo-300 dark:hover:text-amber-400"
-        >
-          <Code2 className="h-3.5 w-3.5" />
-          <span>REST API & OpenAPI Explorer</span>
-          <ArrowRight className="h-3.5 w-3.5" />
-        </button>
+        {!isDemoMode && (
+          <button
+            type="button"
+            onClick={() => navigate('/api-docs')}
+            className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#211D70] hover:text-[#D9232E] dark:text-indigo-300 dark:hover:text-amber-400"
+          >
+            <Code2 className="h-3.5 w-3.5" />
+            <span>REST API & OpenAPI Explorer</span>
+            <ArrowRight className="h-3.5 w-3.5" />
+          </button>
+        )}
       </div>
 
       {loading || !kpis ? (
@@ -461,7 +473,9 @@ export const DashboardPage: React.FC<{ section: 'overview' | 'fleet' | 'technici
               <div className="mt-3 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
                 <span>{kpis.totalPmSchedules} active schedules</span>
                 <span className="font-mono font-semibold text-[#211D70] dark:text-amber-400">
-                  {kpis.complianceScore}% Audit
+                  {kpis.nabhReport
+                    ? `${kpis.nabhReport.readyCount}/${kpis.nabhReport.totalAreas} Ready`
+                    : 'NABH Tracked'}
                 </span>
               </div>
             </div>
@@ -538,7 +552,9 @@ export const DashboardPage: React.FC<{ section: 'overview' | 'fleet' | 'technici
                         </p>
                       </div>
                       <span className="font-mono text-xs font-bold text-[#D9232E] tabular-nums dark:text-amber-400">
-                        {kpis.complianceScore}% Ready
+                        {kpis.nabhReport
+                          ? `${kpis.nabhReport.readyCount} Ready · ${kpis.nabhReport.gapCount} Gap`
+                          : 'Internal readiness'}
                       </span>
                     </div>
 
@@ -740,7 +756,7 @@ export const DashboardPage: React.FC<{ section: 'overview' | 'fleet' | 'technici
                     {
                       code: 'MOD 04',
                       title: 'Calibration & Metrology',
-                      desc: 'ISO/IEC 17025 traceability, tolerance checks & auto clinical lockout.',
+                      desc: 'NABL traceable certificates, tolerance checks & auto clinical lockout.',
                       stat: `${kpis.totalCalibrations} Logs · ${kpis.calibrationsExpiringSoon.length} Expiring`,
                       icon: Gauge,
                       accent: 'text-amber-700 bg-amber-50 dark:bg-amber-950/50 dark:text-amber-400',
@@ -757,9 +773,11 @@ export const DashboardPage: React.FC<{ section: 'overview' | 'fleet' | 'technici
                     },
                     {
                       code: 'MOD 06',
-                      title: 'Compliance & Audit Binder',
-                      desc: 'NABH, JCI, TJC, NFPA 99 & CDSCO clause verification and PDF binder export.',
-                      stat: `${kpis.complianceScore}% Overall Readiness`,
+                      title: 'Accreditation Readiness',
+                      desc: 'NABH 6th Edition equipment readiness areas & NABH Evidence Pack PDF export.',
+                      stat: kpis.nabhReport
+                        ? `${kpis.nabhReport.readyCount} Ready · ${kpis.nabhReport.partialCount} Partial · ${kpis.nabhReport.gapCount} Gap`
+                        : 'NABH 6th Edition',
                       icon: ShieldCheck,
                       accent: 'text-teal-700 bg-teal-50 dark:bg-teal-950/50 dark:text-teal-400',
                       path: '/compliance',
@@ -1212,36 +1230,36 @@ export const DashboardPage: React.FC<{ section: 'overview' | 'fleet' | 'technici
                       Details
                     </button>
                   </div>
-                  <div className="p-5 space-y-3.5">
-                    {(['NABH', 'JCI', 'TJC', 'NFPA99', 'CDSCO'] as AccreditationStandard[]).map((std) => {
-                      const entry = kpis.complianceByStandard?.[std];
-                      if (!entry) return null;
+                  <div className="p-5 space-y-3">
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Internal readiness indicator — Self-assessment from your records. Not an accreditation score.
+                    </p>
+                    {(kpis.nabhReport?.areas ?? []).map((area) => {
+                      const pct =
+                        area.totalCount > 0 ? Math.min(100, Math.round((area.linkedCount / area.totalCount) * 100)) : 0;
+                      const barColor =
+                        area.status === 'Ready'
+                          ? 'bg-emerald-600'
+                          : area.status === 'Partial'
+                            ? 'bg-amber-500'
+                            : 'bg-[#D9232E]';
                       return (
                         <button
-                          key={std}
+                          key={area.id}
                           type="button"
-                          onClick={() => navigate(`/compliance/${std}`)}
+                          onClick={() => navigate('/compliance')}
                           className="block w-full text-left group"
                         >
-                          <div className="flex items-center justify-between text-xs">
-                            <span className="font-semibold text-[#1A1759] group-hover:text-[#D9232E] dark:text-slate-200 dark:group-hover:text-amber-400">
-                              {std}
+                          <div className="flex items-center justify-between text-xs gap-2">
+                            <span className="truncate font-semibold text-[#1A1759] group-hover:text-[#D9232E] dark:text-slate-200 dark:group-hover:text-amber-400">
+                              {area.name}
                             </span>
-                            <span className="font-mono text-slate-600 tabular-nums dark:text-slate-400">
-                              {entry.compliant}/{entry.total} clauses · {entry.score}%
+                            <span className="shrink-0 font-mono text-[11px] text-slate-600 tabular-nums dark:text-slate-400">
+                              {area.countLabel} · {area.status}
                             </span>
                           </div>
-                          <div className="mt-1.5 h-2 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-[#0D1025]">
-                            <div
-                              className={`h-full rounded-full ${
-                                entry.score >= 85
-                                  ? 'bg-emerald-600'
-                                  : entry.score >= 60
-                                  ? 'bg-amber-500'
-                                  : 'bg-[#D9232E]'
-                              }`}
-                              style={{ width: `${entry.score}%` }}
-                            />
+                          <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-[#0D1025]">
+                            <div className={`h-full rounded-full ${barColor}`} style={{ width: `${pct}%` }} />
                           </div>
                         </button>
                       );
@@ -1251,20 +1269,26 @@ export const DashboardPage: React.FC<{ section: 'overview' | 'fleet' | 'technici
               </div>
 
               {/* Bottom Engineering & Backend Resources Strip */}
-              <div className="grid grid-cols-1 gap-4 rounded-xl border border-slate-200 bg-white p-5 sm:grid-cols-3 dark:border-[#24284A] dark:bg-[#141836]">
-                <button
-                  type="button"
-                  onClick={() => navigate('/api-docs')}
-                  className="flex items-start justify-between gap-3 rounded-lg p-3 text-left transition-colors hover:bg-[#F7F8FC] dark:hover:bg-[#1E234B]/60"
-                >
-                  <div>
-                    <p className="text-xs font-bold text-[#211D70] dark:text-white">REST API & OpenAPI Docs</p>
-                    <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                      Integrate HL7/HIS telemetry with SunMedX v1 endpoints.
-                    </p>
-                  </div>
-                  <ExternalLink className="h-4 w-4 shrink-0 text-[#D9232E] dark:text-amber-400" />
-                </button>
+              <div
+                className={`grid grid-cols-1 gap-4 rounded-xl border border-slate-200 bg-white p-5 ${
+                  isDemoMode ? 'sm:grid-cols-1' : 'sm:grid-cols-2'
+                } dark:border-[#24284A] dark:bg-[#141836]`}
+              >
+                {!isDemoMode && (
+                  <button
+                    type="button"
+                    onClick={() => navigate('/api-docs')}
+                    className="flex items-start justify-between gap-3 rounded-lg p-3 text-left transition-colors hover:bg-[#F7F8FC] dark:hover:bg-[#1E234B]/60"
+                  >
+                    <div>
+                      <p className="text-xs font-bold text-[#211D70] dark:text-white">REST API & OpenAPI Docs</p>
+                      <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                        Explore live SunMedX v1 REST endpoints for assets, work orders, PM, calibration, and call logs.
+                      </p>
+                    </div>
+                    <ExternalLink className="h-4 w-4 shrink-0 text-[#D9232E] dark:text-amber-400" />
+                  </button>
+                )}
 
                 <button
                   type="button"
@@ -1272,23 +1296,9 @@ export const DashboardPage: React.FC<{ section: 'overview' | 'fleet' | 'technici
                   className="flex items-start justify-between gap-3 rounded-lg p-3 text-left transition-colors hover:bg-[#F7F8FC] dark:hover:bg-[#1E234B]/60"
                 >
                   <div>
-                    <p className="text-xs font-bold text-[#211D70] dark:text-white">Generate Audit Binder PDF</p>
+                    <p className="text-xs font-bold text-[#211D70] dark:text-white">Generate NABH Evidence Pack</p>
                     <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                      Compile signed work orders and NABL certs for hospital survey.
-                    </p>
-                  </div>
-                  <ExternalLink className="h-4 w-4 shrink-0 text-[#D9232E] dark:text-amber-400" />
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => navigate('/reports')}
-                  className="flex items-start justify-between gap-3 rounded-lg p-3 text-left transition-colors hover:bg-[#F7F8FC] dark:hover:bg-[#1E234B]/60"
-                >
-                  <div>
-                    <p className="text-xs font-bold text-[#211D70] dark:text-white">Automated KPI Digests</p>
-                    <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                      Schedule weekly PDF or CSV fleet summaries for leadership.
+                      Compile equipment logs, PMs, call register & NABL certs for NABH 6th Edition.
                     </p>
                   </div>
                   <ExternalLink className="h-4 w-4 shrink-0 text-[#D9232E] dark:text-amber-400" />
@@ -1358,7 +1368,7 @@ export const DashboardPage: React.FC<{ section: 'overview' | 'fleet' | 'technici
                           <div className="text-xs text-slate-400">{asset.departmentName}</div>
                         </td>
                         <td className="px-4 py-3 font-mono text-xs text-slate-600 dark:text-slate-300">
-                          {asset.purchaseDate}
+                          {formatIstDate(asset.purchaseDate)}
                         </td>
                         <td className="px-4 py-3 text-right font-mono text-xs tabular-nums text-slate-700 dark:text-slate-300">
                           {asset.ageYears}y / {asset.expectedLifespanYears}y
@@ -1424,7 +1434,7 @@ export const DashboardPage: React.FC<{ section: 'overview' | 'fleet' | 'technici
             <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
               <div className="rounded-xl border border-slate-200 bg-white p-5 lg:col-span-5 dark:border-[#24284A] dark:bg-[#141836]">
                 <h2 className="font-display text-base font-bold text-[#211D70] dark:text-white">
-                  Schedule Automated Report
+                  Create KPI Report Template
                 </h2>
                 <form onSubmit={handleCreateReport} className="mt-4 space-y-3.5">
                   <div>
@@ -1507,7 +1517,7 @@ export const DashboardPage: React.FC<{ section: 'overview' | 'fleet' | 'technici
                     className="inline-flex w-full items-center justify-center gap-1.5 rounded-md bg-[#D9232E] px-4 py-2.5 text-xs font-semibold text-white transition-colors hover:bg-[#B91C1C]"
                   >
                     <Plus className="h-4 w-4" />
-                    Save Report Schedule
+                    Save Report Template
                   </button>
                 </form>
               </div>
@@ -1515,7 +1525,7 @@ export const DashboardPage: React.FC<{ section: 'overview' | 'fleet' | 'technici
               <div className="rounded-xl border border-slate-200 bg-white lg:col-span-7 dark:border-[#24284A] dark:bg-[#141836]">
                 <div className="border-b border-slate-100 px-5 py-4 dark:border-[#24284A]">
                   <h2 className="font-display text-base font-bold text-[#211D70] dark:text-white">
-                    Active Report Schedules
+                    Saved KPI Report Templates
                   </h2>
                 </div>
                 <div className="divide-y divide-slate-100 dark:divide-[#24284A]">
@@ -1533,7 +1543,7 @@ export const DashboardPage: React.FC<{ section: 'overview' | 'fleet' | 'technici
                         </p>
                       </div>
                       <span className="font-mono text-[11px] text-slate-400 whitespace-nowrap">
-                        {rep.lastRunAt ? `Last: ${rep.lastRunAt.slice(0, 10)}` : 'Pending first run'}
+                        {rep.lastRunAt ? `Last: ${formatIstDate(rep.lastRunAt)} IST` : 'Pending first run'}
                       </span>
                     </div>
                   ))}

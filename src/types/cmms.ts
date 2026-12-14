@@ -14,11 +14,12 @@ export type WorkOrderPriority = 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'LOW';
 export type WorkOrderStatus = 'OPEN' | 'ACKNOWLEDGED' | 'IN_PROGRESS' | 'PENDING_CAPA' | 'CLOSED';
 
 export type PmTriggerType = 'CALENDAR' | 'RUN_HOURS' | 'USE_CYCLES' | 'SENSOR_THRESHOLD' | 'MULTI_CONDITION';
-export type AccreditationStandard = 'NABH' | 'JCI' | 'TJC' | 'NFPA99' | 'CDSCO';
+export type AccreditationStandard = 'NABH';
 export type CalibrationResult = 'PASS' | 'FAIL';
 export type ContractType = 'AMC' | 'CMC';
 export type ContractStatus = 'ACTIVE' | 'EXPIRING' | 'EXPIRED';
 export type ComplianceStatus = 'COMPLIANT' | 'GAP' | 'PENDING';
+export type NabhReadinessStatus = 'Ready' | 'Partial' | 'Gap';
 
 export interface AuthUser {
   id: string;
@@ -28,6 +29,7 @@ export interface AuthUser {
   departmentId: string | null;
   vendorId: string | null;
   isDemo?: boolean;
+  expiresAt?: string | null;
 }
 
 export interface Hospital {
@@ -276,6 +278,48 @@ export interface ComplianceRecord {
   evidenceWorkOrderIds: string[];
   evidenceCalibrationIds: string[];
   lastCheckedAt: string;
+}
+
+export type NabhAreaKey =
+  | 'inventory_logs'
+  | 'preventive_maintenance'
+  | 'calibration'
+  | 'breakdown_handling'
+  | 'capa'
+  | 'staff_competency';
+
+export interface NabhGapItem {
+  label: string;
+  linkPath?: string;
+}
+
+export interface NabhReadinessArea {
+  id: string;
+  key: NabhAreaKey;
+  name: string;
+  description: string;
+  status: NabhReadinessStatus;
+  linkedCount: number;
+  totalCount: number;
+  countLabel: string;
+  gapSummary: string;
+  gapItems: NabhGapItem[];
+  evidenceWorkOrderIds: string[];
+  evidenceCalibrationIds: string[];
+  evidenceCallLogIds: string[];
+  lastCheckedAt: string;
+}
+
+export interface NabhReadinessReport {
+  standardLabel: string;
+  indicatorTitle: string;
+  indicatorNote: string;
+  disclaimer: string;
+  readyCount: number;
+  partialCount: number;
+  gapCount: number;
+  totalAreas: number;
+  areas: NabhReadinessArea[];
 }
 
 export interface StaffMember {

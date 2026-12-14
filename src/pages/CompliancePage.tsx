@@ -13,123 +13,86 @@ import {
 } from 'lucide-react';
 import { SkeletonTable } from '../components/ClinicalBadges';
 import { useAuth } from '../context/AuthContext';
-import type { AccreditationStandard, ComplianceRecord } from '../types/cmms';
+import type {
+  AccreditationStandard,
+  NabhReadinessArea,
+  NabhReadinessReport,
+  NabhReadinessStatus,
+} from '../types/cmms';
 import { buildAuditBinderPdf, type AuditBinderPayload } from '../utils/auditBinderPdf';
 import {
   formatCallResponseDuration,
   formatPartsSummary,
-  getComplianceScoreTone,
-  type ComplianceSummary,
+  NABH_DISCLAIMER,
+  NABH_INDICATOR_NOTE,
+  NABH_INDICATOR_TITLE,
+  NABH_STANDARD_TITLE,
 } from '../utils/cmmsRules';
 import { downloadCsv } from '../utils/csvExport';
+import { formatIstDate, formatIstDateTime } from '../utils/istDate';
 
-const QUADRANT_ORDER: AccreditationStandard[] = ['NABH', 'JCI', 'TJC', 'CDSCO'];
-
-function getToneStyles(score: number) {
-  const tone = getComplianceScoreTone(score);
-  if (tone === 'red') {
+function getAreaStatusStyles(status: NabhReadinessStatus) {
+  if (status === 'Gap') {
     return {
-      stroke: '#E11D48',
-      text: 'text-rose-600 dark:text-rose-400',
-      badge: 'border-rose-200 bg-rose-50 text-rose-700 dark:border-rose-900 dark:bg-rose-950/50 dark:text-rose-300',
+      badge:
+        'border-rose-200 bg-rose-50 text-rose-700 dark:border-rose-900 dark:bg-rose-950/50 dark:text-rose-300',
+      border: 'border-l-rose-500',
       bar: 'bg-rose-500',
-      label: 'Critical Gap (<60%)',
+      icon: XCircle,
+      iconColor: 'text-rose-600 dark:text-rose-400',
     };
   }
-  if (tone === 'amber') {
+  if (status === 'Partial') {
     return {
-      stroke: '#D97706',
-      text: 'text-amber-600 dark:text-amber-400',
-      badge: 'border-amber-200 bg-amber-50 text-amber-700 dark:border-amber-900 dark:bg-amber-950/50 dark:text-amber-300',
+      badge:
+        'border-amber-200 bg-amber-50 text-amber-700 dark:border-amber-900 dark:bg-amber-950/50 dark:text-amber-300',
+      border: 'border-l-amber-500',
       bar: 'bg-amber-500',
-      label: 'Moderate (60–80%)',
+      icon: AlertTriangle,
+      iconColor: 'text-amber-600 dark:text-amber-400',
     };
   }
   return {
-    stroke: '#1D9E75',
-    text: 'text-[#1D9E75] dark:text-emerald-400',
-    badge: 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300',
+    badge:
+      'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300',
+    border: 'border-l-[#1D9E75]',
     bar: 'bg-[#1D9E75]',
-    label: 'Audit Ready (>80%)',
+    icon: CheckCircle2,
+    iconColor: 'text-[#1D9E75] dark:text-emerald-400',
   };
 }
 
-const ScoreRing: React.FC<{ score: number; size?: number; strokeWidth?: number }> = ({
-  score,
-  size = 64,
-  strokeWidth = 7,
-}) => {
-  const tone = getToneStyles(score);
-  const radius = (size - strokeWidth) / 2;
-  const circumference = 2 * Math.PI * radius;
-  const dashOffset = circumference - (Math.max(0, Math.min(100, score)) / 100) * circumference;
-
-  return (
-    <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`} className="shrink-0">
-      <circle
-        cx={size / 2}
-        cy={size / 2}
-        r={radius}
-        fill="none"
-        stroke="currentColor"
-        strokeWidth={strokeWidth}
-        className="text-slate-100 dark:text-slate-800"
-      />
-      <circle
-        cx={size / 2}
-        cy={size / 2}
-        r={radius}
-        fill="none"
-        stroke={tone.stroke}
-        strokeWidth={strokeWidth}
-        strokeLinecap="round"
-        strokeDasharray={circumference}
-        strokeDashoffset={dashOffset}
-        transform={`rotate(-90 ${size / 2} ${size / 2})`}
-      />
-      <text
-        x={size / 2}
-        y={size / 2 + 5}
-        textAnchor="middle"
-        className="fill-slate-900 font-mono text-sm font-bold dark:fill-slate-100"
-      >
-        {score}%
-      </text>
-    </svg>
-  );
-};
-
 export const CompliancePage: React.FC<{
   mode: 'overview' | 'standard' | 'binder';
-  standard?: AccreditationStandard;
-}> = ({ mode, standard }) => {
-  const { apiFetch, navigate, user } = useAuth();
-  const [summary, setSummary] = useState<ComplianceSummary | null>(null);
-  const [records, setRecords] = useState<ComplianceRecord[]>([]);
+  standard?: AccreditationStandard | string;
+}> = ({ mode }) => {
+  const { apiFetch, navigate } = useAuth();
+  const [nabhReport, setNabhReport] = useState<NabhReadinessReport | null>(null);
   const [binderData, setBinderData] = useState<AuditBinderPayload | null>(null);
   const [loading, setLoading] = useState(true);
 
-  const [binderStandard, setBinderStandard] = useState<string>(standard || 'NABH');
-  const [showBinderModal, setShowBinderModal] = useState(false);
-  const [generatingBinder, setGeneratingBinder] = useState(false);
-  const [binderProgress, setBinderProgress] = useState(0);
-  const [binderStage, setBinderStage] = useState('');
+  const [showPackModal, setShowPackModal] = useState(false);
+  const [generatingPack, setGeneratingPack] = useState(false);
+  const [packProgress, setPackProgress] = useState(0);
+  const [packStage, setPackStage] = useState('');
   const [generatedFileName, setGeneratedFileName] = useState<string | null>(null);
-  const [lastBinderPayload, setLastBinderPayload] = useState<AuditBinderPayload | null>(null);
-  const [inspectedClause, setInspectedClause] = useState<ComplianceRecord | null>(null);
+  const [lastPackPayload, setLastPackPayload] = useState<AuditBinderPayload | null>(null);
+  const [inspectedArea, setInspectedArea] = useState<NabhReadinessArea | null>(null);
 
   const load = () => {
     setLoading(true);
     if (mode === 'binder') {
-      apiFetch<AuditBinderPayload>(`/compliance/binder?standard=${binderStandard}`)
-        .then(setBinderData)
+      apiFetch<AuditBinderPayload>('/compliance/binder?standard=NABH')
+        .then((res) => {
+          setBinderData(res);
+          if (res.nabhReport) setNabhReport(res.nabhReport);
+        })
         .catch(() => {})
         .finally(() => setLoading(false));
     } else {
-      apiFetch<{ summary: ComplianceSummary; records: ComplianceRecord[] }>('/compliance/score')
+      apiFetch<{ nabhReport: NabhReadinessReport }>('/compliance/score')
         .then((res) => {
-          setSummary(res.summary);
-          setRecords(res.records);
+          setNabhReport(res.nabhReport);
         })
         .catch(() => {})
         .finally(() => setLoading(false));
@@ -137,58 +100,48 @@ export const CompliancePage: React.FC<{
   };
 
   useEffect(() => {
-    if (standard) setBinderStandard(standard);
     load();
-  }, [mode, standard]);
+  }, [mode]);
 
-  const handleToggleClauseStatus = async (
-    clause: ComplianceRecord,
-    nextStatus: ComplianceRecord['status']
-  ) => {
-    await apiFetch(`/compliance/clauses/${clause.id}`, {
-      method: 'PUT',
-      body: { status: nextStatus },
-    });
-    load();
-  };
-
-  const handleGenerateAuditBinder = async () => {
-    setShowBinderModal(true);
-    setGeneratingBinder(true);
+  const handleGenerateEvidencePack = async () => {
+    setShowPackModal(true);
+    setGeneratingPack(true);
     setGeneratedFileName(null);
-    setBinderProgress(18);
-    setBinderStage('Collecting hospital accreditation scores & clause evidence...');
+    setPackProgress(18);
+    setPackStage('Collecting hospital equipment inventory & NABH readiness records...');
 
     try {
-      const payload = await apiFetch<AuditBinderPayload>(
-        `/compliance/binder?standard=${encodeURIComponent(binderStandard)}`
-      );
-      setLastBinderPayload(payload);
-      setBinderProgress(48);
-      setBinderStage('Compiling PM schedules & NABL calibration certificates...');
-      await new Promise((r) => setTimeout(r, 180));
+      const payload = await apiFetch<AuditBinderPayload>('/compliance/binder?standard=NABH');
+      setLastPackPayload(payload);
+      setPackProgress(48);
+      setPackStage('Compiling PM completion logs & NABL traceable calibration certificates...');
+      await new Promise((r) => setTimeout(r, 150));
 
-      setBinderProgress(78);
-      setBinderStage('Assembling CAPA closure records, corrective WOs & technician credentials...');
-      await new Promise((r) => setTimeout(r, 180));
+      setPackProgress(78);
+      setPackStage('Assembling breakdown complaint register, CAPA records & staff qualifications...');
+      await new Promise((r) => setTimeout(r, 150));
 
-      setBinderProgress(94);
-      setBinderStage('Rendering multi-section PDF Audit Binder...');
-      const fileName = await buildAuditBinderPdf(payload, binderStandard);
+      setPackProgress(94);
+      setPackStage('Rendering NABH Evidence Pack PDF (IST)...');
+      const fileName = await buildAuditBinderPdf(payload, 'NABH');
 
-      setBinderProgress(100);
-      setBinderStage(`Audit binder ready: ${fileName}`);
+      setPackProgress(100);
+      setPackStage(`NABH Evidence Pack ready: ${fileName}`);
       setGeneratedFileName(fileName);
     } catch (err) {
-      setBinderStage(err instanceof Error ? err.message : 'Failed to generate Audit Binder.');
+      setPackStage(err instanceof Error ? err.message : 'Failed to generate NABH Evidence Pack.');
     } finally {
-      setGeneratingBinder(false);
+      setGeneratingPack(false);
     }
   };
 
   if (loading) return <SkeletonTable rows={6} cols={5} />;
 
+  // NABH Evidence Pack Online View (/compliance/binder)
   if (mode === 'binder' && binderData) {
+    const report = binderData.nabhReport ?? nabhReport;
+    const assetsList = binderData.assets ?? [];
+    const calls = binderData.callLogSummary?.recentCalls ?? [];
     return (
       <div className="space-y-6">
         <div className="no-print flex flex-wrap items-center justify-between gap-3">
@@ -198,16 +151,16 @@ export const CompliancePage: React.FC<{
             className="inline-flex items-center gap-1.5 text-sm font-medium text-slate-600 hover:text-slate-900 dark:text-slate-300"
           >
             <ArrowLeft className="h-4 w-4" />
-            Back to Compliance Readiness
+            Back to Accreditation Readiness
           </button>
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={() => void buildAuditBinderPdf(binderData, binderStandard)}
+              onClick={() => void buildAuditBinderPdf(binderData, 'NABH')}
               className="inline-flex items-center gap-1.5 rounded-lg bg-[#1D9E75] px-4 py-2 text-xs font-semibold text-white hover:bg-[#178562]"
             >
               <Download className="h-4 w-4" />
-              Download PDF Binder
+              Download NABH Evidence Pack PDF
             </button>
             <button
               type="button"
@@ -220,712 +173,771 @@ export const CompliancePage: React.FC<{
           </div>
         </div>
 
-        <div className="rounded-xl border border-slate-200 bg-white p-8 dark:border-slate-800 dark:bg-slate-900">
-          <div className="border-b border-slate-200 pb-4 dark:border-slate-800">
-            <h1 className="font-display text-2xl font-bold text-slate-900 dark:text-slate-100">
-              SunMedX Accreditation Compliance Binder
-            </h1>
-            <p className="mt-1 text-sm text-slate-500">
-              {binderData.hospital} · Generated {binderData.generatedAt.slice(0, 10)} · Overall Score:{' '}
-              <strong className="font-mono text-[#1D9E75]">{binderData.summary.overallScore}%</strong>
+        <div className="rounded-xl border border-slate-200 bg-white p-6 sm:p-8 dark:border-slate-800 dark:bg-slate-900">
+          {/* Header */}
+          <div className="border-b border-slate-200 pb-5 dark:border-slate-800">
+            <p className="font-mono text-xs font-semibold uppercase tracking-wider text-[#1D9E75]">
+              NABH 6th Edition, Medical Equipment Management evidence
             </p>
+            <h1 className="mt-1 font-display text-2xl font-bold text-slate-900 dark:text-slate-100">
+              NABH Evidence Pack
+            </h1>
+            <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-sm text-slate-600 dark:text-slate-400">
+              <span>{binderData.hospital}</span>
+              <span className="font-mono text-xs">
+                Generated: {formatIstDateTime(binderData.generatedAt, true)}
+              </span>
+            </div>
+            {report && (
+              <div className="mt-4 flex flex-wrap items-center gap-3 rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-xs dark:border-slate-800 dark:bg-slate-800/50">
+                <span className="font-semibold text-slate-800 dark:text-slate-100">
+                  {NABH_INDICATOR_TITLE}:
+                </span>
+                <span className="rounded border border-emerald-200 bg-emerald-50 px-2 py-0.5 font-mono font-bold text-emerald-700 dark:border-emerald-900 dark:bg-emerald-950/60 dark:text-emerald-300">
+                  {report.readyCount} Ready
+                </span>
+                <span className="rounded border border-amber-200 bg-amber-50 px-2 py-0.5 font-mono font-bold text-amber-700 dark:border-amber-900 dark:bg-amber-950/60 dark:text-amber-300">
+                  {report.partialCount} Partial
+                </span>
+                <span className="rounded border border-rose-200 bg-rose-50 px-2 py-0.5 font-mono font-bold text-rose-700 dark:border-rose-900 dark:bg-rose-950/60 dark:text-rose-300">
+                  {report.gapCount} Gap
+                </span>
+                <span className="text-slate-500 dark:text-slate-400">{NABH_INDICATOR_NOTE}</span>
+              </div>
+            )}
           </div>
 
+          {/* 1. Summary */}
           <h2 className="mt-6 font-display text-base font-bold text-slate-900 dark:text-slate-100">
-            1. Standard Clauses & Audit Status ({(binderData.allRecords || binderData.records).length})
+            1. Summary ({report?.areas.length ?? 6} Readiness Areas)
           </h2>
-          <table className="mt-3 w-full text-left text-xs">
-            <thead className="border-b border-slate-200 text-slate-500 dark:border-slate-800">
-              <tr>
-                <th className="py-2">Standard</th>
-                <th className="py-2">Clause</th>
-                <th className="py-2">Requirement</th>
-                <th className="py-2">Required Evidence</th>
-                <th className="py-2">Evidence Linked</th>
-                <th className="py-2">Status</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-              {(binderData.allRecords || binderData.records).map((r) => (
-                <tr key={r.id}>
-                  <td className="py-2.5 font-mono font-bold">{r.standard}</td>
-                  <td className="py-2.5 font-mono">{r.clauseId}</td>
-                  <td className="py-2.5">{r.clauseName}</td>
-                  <td className="py-2.5 text-slate-500">{r.requiredEvidence}</td>
-                  <td className="py-2.5 text-slate-600">{r.evidenceLinked || r.gapSummary}</td>
-                  <td className="py-2.5 font-semibold">{r.status}</td>
+          <div className="mt-3 overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-slate-200 text-slate-500 dark:border-slate-800">
+                <tr>
+                  <th className="py-2 pr-3">Area</th>
+                  <th className="py-2 pr-3">Description</th>
+                  <th className="py-2 pr-3">Coverage</th>
+                  <th className="py-2 pr-3">Status</th>
+                  <th className="py-2">Specific Gap</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {(report?.areas ?? []).map((area) => {
+                  const st = getAreaStatusStyles(area.status);
+                  return (
+                    <tr key={area.id}>
+                      <td className="py-2.5 pr-3 font-semibold text-slate-800 dark:text-slate-100">
+                        {area.name}
+                      </td>
+                      <td className="py-2.5 pr-3 text-slate-500 dark:text-slate-400">{area.description}</td>
+                      <td className="py-2.5 pr-3 font-mono text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                        {area.countLabel}
+                      </td>
+                      <td className="py-2.5 pr-3">
+                        <span className={`rounded border px-2 py-0.5 font-mono text-[11px] font-semibold ${st.badge}`}>
+                          {area.status}
+                        </span>
+                      </td>
+                      <td className="py-2.5 text-slate-600 dark:text-slate-300">{area.gapSummary}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
 
+          {/* 2. Equipment Register */}
           <h2 className="mt-8 font-display text-base font-bold text-slate-900 dark:text-slate-100">
-            2. PM Completion Evidence ({binderData.pmEvidence.length})
+            2. Equipment Register ({assetsList.length})
           </h2>
-          <ul className="mt-2 space-y-1.5 text-xs text-slate-600 dark:text-slate-300">
-            {binderData.pmEvidence.map((pm) => (
-              <li key={pm.id} className="font-mono">
-                {pm.assetName} ({pm.assetSerial}) · {pm.standardClause} · {pm.checklistTemplateId} · Next Due{' '}
-                {pm.nextDueAt.slice(0, 10)} · {pm.status}
-              </li>
-            ))}
-          </ul>
-
-          <h2 className="mt-8 font-display text-base font-bold text-slate-900 dark:text-slate-100">
-            3. Calibration Certificates ({binderData.calibrations.length})
-          </h2>
-          <ul className="mt-2 space-y-1.5 text-xs text-slate-600 dark:text-slate-300">
-            {binderData.calibrations.map((c) => (
-              <li key={c.id} className="font-mono">
-                {c.id.toUpperCase()} · {c.assetName} · {c.protocolId} · {c.result} ({c.postReading} {c.unit})
-              </li>
-            ))}
-          </ul>
-
-          <h2 className="mt-8 font-display text-base font-bold text-slate-900 dark:text-slate-100">
-            4. CAPA Closure Records ({binderData.capaRecords.length})
-          </h2>
-          <ul className="mt-2 space-y-1.5 text-xs text-slate-600 dark:text-slate-300">
-            {binderData.capaRecords.map((cp) => (
-              <li key={cp.id}>
-                <span className="font-mono font-semibold">{cp.id.toUpperCase()}</span> · {cp.assetName} ·{' '}
-                {cp.rootCauseWhy5 || cp.rootCauseWhy1} · Action: {cp.correctiveAction} ({cp.actionOwner})
-              </li>
-            ))}
-          </ul>
-
-          <h2 className="mt-8 font-display text-base font-bold text-slate-900 dark:text-slate-100">
-            5. Corrective Work Order Log ({binderData.correctiveWorkOrders.length})
-          </h2>
-          <ul className="mt-2 space-y-1.5 text-xs text-slate-600 dark:text-slate-300">
-            {binderData.correctiveWorkOrders.map((w) => (
-              <li key={w.id} className="font-mono">
-                {w.id.toUpperCase()} · {w.assetName} · {w.status} · Parts: {formatPartsSummary(w.partsUsed)} ·{' '}
-                {w.laborHours}h
-              </li>
-            ))}
-          </ul>
-
-          <h2 className="mt-8 font-display text-base font-bold text-slate-900 dark:text-slate-100">
-            6. Technician Qualification Records ({binderData.technicians.length})
-          </h2>
-          <ul className="mt-2 space-y-1.5 text-xs text-slate-600 dark:text-slate-300">
-            {binderData.technicians.map((t) => (
-              <li key={t.id}>
-                <strong>{t.name}</strong> ({t.role}) — {t.qualification} · Closed {t.closedWorkOrders}/
-                {t.totalWorkOrders} WOs
-              </li>
-            ))}
-          </ul>
-
-          {binderData.callLogSummary && (
-            <>
-              <h2 className="mt-8 font-display text-base font-bold text-slate-900 dark:text-slate-100">
-                7. Call Log &amp; NABH Breakdown Complaint Register ({binderData.callLogSummary.totalCalls} Logged Calls)
-              </h2>
-              <div className="mt-2 grid grid-cols-2 gap-3 text-xs sm:grid-cols-4">
-                <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 dark:border-slate-800 dark:bg-slate-800/40">
-                  <p className="text-slate-500">Open / Unacknowledged</p>
-                  <p className="mt-0.5 font-mono font-bold text-slate-900 dark:text-slate-100">
-                    {binderData.callLogSummary.openCalls} / {binderData.callLogSummary.unacknowledgedCount}
-                  </p>
-                </div>
-                <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 dark:border-slate-800 dark:bg-slate-800/40">
-                  <p className="text-slate-500">Avg Response Time</p>
-                  <p className="mt-0.5 font-mono font-bold text-slate-900 dark:text-slate-100">
-                    {formatCallResponseDuration(binderData.callLogSummary.avgResponseMinutes)}
-                  </p>
-                </div>
-                <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 dark:border-slate-800 dark:bg-slate-800/40">
-                  <p className="text-slate-500">Converted to WO</p>
-                  <p className="mt-0.5 font-mono font-bold text-slate-900 dark:text-slate-100">
-                    {binderData.callLogSummary.convertedToWoCount}
-                  </p>
-                </div>
-                <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 dark:border-slate-800 dark:bg-slate-800/40">
-                  <p className="text-slate-500">Repeat Failure Devices (90d)</p>
-                  <p className="mt-0.5 font-mono font-bold text-amber-600 dark:text-amber-400">
-                    {binderData.callLogSummary.repeatFailureDevices.length}
-                  </p>
-                </div>
-              </div>
-              <ul className="mt-3 space-y-1.5 text-xs text-slate-600 dark:text-slate-300">
-                {binderData.callLogSummary.recentCalls.map((cl) => (
-                  <li key={cl.id} className="font-mono">
-                    {cl.id} · {cl.receivedAt.slice(0, 10)} · {cl.callerName} ({cl.callerDepartment}) ·{' '}
-                    {cl.assetName || cl.assetFreeText || 'Unlisted'} · {cl.priority} · {cl.status}
-                    {cl.linkedWorkOrderId ? ` · WO ${cl.linkedWorkOrderId.toUpperCase()}` : ''}
-                  </li>
+          <div className="mt-3 overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-slate-200 text-slate-500 dark:border-slate-800">
+                <tr>
+                  <th className="py-2 pr-3">Asset ID</th>
+                  <th className="py-2 pr-3">Device & Model</th>
+                  <th className="py-2 pr-3">Serial</th>
+                  <th className="py-2 pr-3">Department</th>
+                  <th className="py-2 pr-3">Criticality</th>
+                  <th className="py-2 pr-3">Status</th>
+                  <th className="py-2">Risk</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {assetsList.map((a) => (
+                  <tr key={a.id}>
+                    <td className="py-2 pr-3 font-mono font-semibold text-[#211D70] dark:text-amber-400">
+                      {a.id.toUpperCase()}
+                    </td>
+                    <td className="py-2 pr-3">
+                      <span className="font-medium text-slate-800 dark:text-slate-100">{a.name}</span>{' '}
+                      <span className="text-slate-500">({a.make} {a.model})</span>
+                    </td>
+                    <td className="py-2 pr-3 font-mono">{a.serialNumber}</td>
+                    <td className="py-2 pr-3">{a.departmentName || a.departmentId}</td>
+                    <td className="py-2 pr-3 font-mono">{a.criticality}</td>
+                    <td className="py-2 pr-3 font-mono">{a.status}</td>
+                    <td className="py-2 font-mono">{a.riskScore}</td>
+                  </tr>
                 ))}
-              </ul>
-            </>
-          )}
+              </tbody>
+            </table>
+          </div>
+
+          {/* 3. PM Completion */}
+          <h2 className="mt-8 font-display text-base font-bold text-slate-900 dark:text-slate-100">
+            3. PM Completion ({binderData.pmEvidence.length})
+          </h2>
+          <div className="mt-3 overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-slate-200 text-slate-500 dark:border-slate-800">
+                <tr>
+                  <th className="py-2 pr-3">Schedule</th>
+                  <th className="py-2 pr-3">Device</th>
+                  <th className="py-2 pr-3">Checklist</th>
+                  <th className="py-2 pr-3">Trigger</th>
+                  <th className="py-2 pr-3">Next Due (IST)</th>
+                  <th className="py-2">Status</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {binderData.pmEvidence.map((pm) => (
+                  <tr key={pm.id}>
+                    <td className="py-2 pr-3 font-mono font-semibold">{pm.id.toUpperCase()}</td>
+                    <td className="py-2 pr-3 font-medium">{pm.assetName || pm.assetId}</td>
+                    <td className="py-2 pr-3 font-mono">{pm.checklistTemplateId}</td>
+                    <td className="py-2 pr-3">{pm.triggerType}</td>
+                    <td className="py-2 pr-3 font-mono">{formatIstDate(pm.nextDueAt)}</td>
+                    <td className="py-2 font-mono font-semibold">{pm.status}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          {/* 4. Calibration Certificates */}
+          <h2 className="mt-8 font-display text-base font-bold text-slate-900 dark:text-slate-100">
+            4. Calibration Certificates ({binderData.calibrations.length})
+          </h2>
+          <div className="mt-3 overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-slate-200 text-slate-500 dark:border-slate-800">
+                <tr>
+                  <th className="py-2 pr-3">Cert ID</th>
+                  <th className="py-2 pr-3">Device</th>
+                  <th className="py-2 pr-3">Post Reading</th>
+                  <th className="py-2 pr-3">Result</th>
+                  <th className="py-2 pr-3">Next Due (IST)</th>
+                  <th className="py-2">Traceable Standard</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {binderData.calibrations.map((c) => (
+                  <tr key={c.id}>
+                    <td className="py-2 pr-3 font-mono font-semibold">{c.id.toUpperCase()}</td>
+                    <td className="py-2 pr-3 font-medium">{c.assetName || c.assetId}</td>
+                    <td className="py-2 pr-3 font-mono">
+                      {c.postReading} {c.unit} ({c.toleranceMin}–{c.toleranceMax})
+                    </td>
+                    <td className="py-2 pr-3 font-mono font-bold">
+                      <span className={c.isClinicallyBlocked ? 'text-rose-600' : 'text-emerald-600'}>
+                        {c.isClinicallyBlocked ? 'CLINICALLY LOCKED OUT' : c.result}
+                      </span>
+                    </td>
+                    <td className="py-2 pr-3 font-mono">{formatIstDate(c.nextDueAt)}</td>
+                    <td className="py-2 text-slate-500">{c.labAccreditationNo || c.referenceStandard}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          {/* 5. Breakdown Complaint Register */}
+          <h2 className="mt-8 font-display text-base font-bold text-slate-900 dark:text-slate-100">
+            5. Breakdown Complaint Register ({calls.length})
+          </h2>
+          <div className="mt-3 overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-slate-200 text-slate-500 dark:border-slate-800">
+                <tr>
+                  <th className="py-2 pr-3">CL ID</th>
+                  <th className="py-2 pr-3">Received (IST)</th>
+                  <th className="py-2 pr-3">Caller & Dept</th>
+                  <th className="py-2 pr-3">Device & Serial</th>
+                  <th className="py-2 pr-3">Complaint</th>
+                  <th className="py-2 pr-3">Action / WO Ref</th>
+                  <th className="py-2">Closed (IST)</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {calls.map((cl) => (
+                  <tr key={cl.id}>
+                    <td className="py-2 pr-3 font-mono font-bold text-[#211D70] dark:text-amber-400">
+                      {cl.id}
+                    </td>
+                    <td className="py-2 pr-3 font-mono whitespace-nowrap">
+                      {formatIstDateTime(cl.receivedAt, true)}
+                    </td>
+                    <td className="py-2 pr-3">
+                      {cl.callerName} ({cl.callerDepartment})
+                    </td>
+                    <td className="py-2 pr-3">
+                      {cl.assetName || cl.assetFreeText || 'Unregistered'}
+                      {cl.assetSerial ? ` · ${cl.assetSerial}` : ''}
+                    </td>
+                    <td className="py-2 pr-3 text-slate-600 dark:text-slate-300">{cl.complaintDescription}</td>
+                    <td className="py-2 pr-3">
+                      {cl.resolutionNote || cl.status}
+                      {cl.linkedWorkOrderId ? ` (${cl.linkedWorkOrderId.toUpperCase()})` : ''}
+                      {cl.responseTimeMinutes != null
+                        ? ` · Resp: ${formatCallResponseDuration(cl.responseTimeMinutes)}`
+                        : ''}
+                    </td>
+                    <td className="py-2 font-mono whitespace-nowrap">
+                      {cl.closedAt ? formatIstDate(cl.closedAt) : cl.status}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          {/* 6. CAPA Records */}
+          <h2 className="mt-8 font-display text-base font-bold text-slate-900 dark:text-slate-100">
+            6. CAPA Records ({binderData.capaRecords.length})
+          </h2>
+          <div className="mt-3 overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-slate-200 text-slate-500 dark:border-slate-800">
+                <tr>
+                  <th className="py-2 pr-3">CAPA ID</th>
+                  <th className="py-2 pr-3">WO Ref</th>
+                  <th className="py-2 pr-3">Device</th>
+                  <th className="py-2 pr-3">Root Cause (Why 1)</th>
+                  <th className="py-2 pr-3">Corrective Action</th>
+                  <th className="py-2">Status & Verified (IST)</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {binderData.capaRecords.map((cp) => (
+                  <tr key={cp.id}>
+                    <td className="py-2 pr-3 font-mono font-semibold">{cp.id.toUpperCase()}</td>
+                    <td className="py-2 pr-3 font-mono">{cp.workOrderId.toUpperCase()}</td>
+                    <td className="py-2 pr-3 font-medium">{cp.assetName}</td>
+                    <td className="py-2 pr-3">{cp.rootCauseWhy1}</td>
+                    <td className="py-2 pr-3">{cp.correctiveAction}</td>
+                    <td className="py-2 font-mono">
+                      {cp.actionStatus}
+                      {cp.effectivenessVerifiedAt ? ` (${formatIstDate(cp.effectivenessVerifiedAt)})` : ''}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          {/* 7. Corrective Work Orders */}
+          <h2 className="mt-8 font-display text-base font-bold text-slate-900 dark:text-slate-100">
+            7. Corrective Work Orders ({binderData.correctiveWorkOrders.length})
+          </h2>
+          <div className="mt-3 overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-slate-200 text-slate-500 dark:border-slate-800">
+                <tr>
+                  <th className="py-2 pr-3">WO ID</th>
+                  <th className="py-2 pr-3">Device</th>
+                  <th className="py-2 pr-3">Priority</th>
+                  <th className="py-2 pr-3">Status</th>
+                  <th className="py-2 pr-3">Technician</th>
+                  <th className="py-2 pr-3">Parts Used</th>
+                  <th className="py-2">Closed (IST)</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {binderData.correctiveWorkOrders.map((wo) => (
+                  <tr key={wo.id}>
+                    <td className="py-2 pr-3 font-mono font-semibold">{wo.id.toUpperCase()}</td>
+                    <td className="py-2 pr-3">{wo.assetName}</td>
+                    <td className="py-2 pr-3 font-mono">{wo.priority}</td>
+                    <td className="py-2 pr-3 font-mono">{wo.status}</td>
+                    <td className="py-2 pr-3">{wo.assignedTo}</td>
+                    <td className="py-2 pr-3">{formatPartsSummary(wo.partsUsed)}</td>
+                    <td className="py-2 font-mono">{wo.closedAt ? formatIstDate(wo.closedAt) : 'Open'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          {/* 8. Staff Qualifications */}
+          <h2 className="mt-8 font-display text-base font-bold text-slate-900 dark:text-slate-100">
+            8. Staff Qualifications ({binderData.technicians.length})
+          </h2>
+          <div className="mt-3 overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-slate-200 text-slate-500 dark:border-slate-800">
+                <tr>
+                  <th className="py-2 pr-3">Engineer / Specialist</th>
+                  <th className="py-2 pr-3">Role</th>
+                  <th className="py-2 pr-3">Qualification & Certification</th>
+                  <th className="py-2 pr-3">WOs Closed</th>
+                  <th className="py-2">Valid Until</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {binderData.technicians.map((t) => (
+                  <tr key={t.id}>
+                    <td className="py-2 pr-3 font-medium">{t.name}</td>
+                    <td className="py-2 pr-3 font-mono">{t.role.replace(/_/g, ' ')}</td>
+                    <td className="py-2 pr-3">{t.qualification}</td>
+                    <td className="py-2 pr-3 font-mono">
+                      {t.closedWorkOrders} / {t.totalWorkOrders}
+                    </td>
+                    <td className="py-2 font-mono">{t.validUntil}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          <p className="mt-8 border-t border-slate-200 pt-4 text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
+            {NABH_DISCLAIMER}
+          </p>
         </div>
       </div>
     );
   }
 
-  const displayedRecords =
-    mode === 'standard' && standard ? records.filter((r) => r.standard === standard) : records;
-  const score = summary?.overallScore ?? 0;
-  const overallTone = getToneStyles(score);
-  const totalClauses = Math.max(1, summary?.totalClauses ?? 0);
-  const compliantClauses = summary?.compliantClauses ?? 0;
-  const partialClauses = summary?.pendingClauses ?? 0;
-  const gapClauses = summary?.gapClauses ?? 0;
-
-  // Multi-segment donut geometry
-  const donutSize = 160;
-  const donutStroke = 18;
-  const donutRadius = (donutSize - donutStroke) / 2;
-  const donutCircumference = 2 * Math.PI * donutRadius;
-  const compliantLen = (compliantClauses / totalClauses) * donutCircumference;
-  const partialLen = (partialClauses / totalClauses) * donutCircumference;
-  const gapLen = (gapClauses / totalClauses) * donutCircumference;
-
-  const canEdit = user && ['BME_HEAD', 'SUPER_ADMIN'].includes(user.role);
-
-  const quadrantCards = QUADRANT_ORDER.map((stdName) => {
-    const found = summary?.byStandard.find((s) => s.standard === stdName);
-    const total = found?.total ?? 0;
-    const compliant = found?.compliant ?? 0;
-    return {
-      standard: stdName,
-      score: found?.score ?? 0,
-      compliant,
-      total,
-      gapsCount: Math.max(0, total - compliant),
-    };
-  });
+  // Accreditation Readiness Overview (ONE NABH view split into 6 areas)
+  const report = nabhReport;
+  const readyCount = report?.readyCount ?? 0;
+  const partialCount = report?.partialCount ?? 0;
+  const gapCount = report?.gapCount ?? 0;
+  const totalAreas = report?.totalAreas ?? 6;
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+      {/* Header */}
+      <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
-            Accreditation Readiness & Audit Binder
+          <p className="font-mono text-xs font-semibold uppercase tracking-wider text-[#1D9E75]">
+            {NABH_STANDARD_TITLE}
+          </p>
+          <h1 className="mt-1 font-display text-2xl font-bold text-slate-900 dark:text-slate-100">
+            Accreditation Readiness
           </h1>
           <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
-            Live NABH, JCI, TJC & CDSCO clause readiness mapped to preventive maintenance, calibration certificates, and CAPA evidence
+            Self-assessment across medical equipment inventory, preventive maintenance, calibration, breakdown handling, CAPA, and staff competency.
           </p>
         </div>
-
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={() =>
+            onClick={() => {
+              if (!report) return;
+              const exportedAtIst = formatIstDateTime(new Date().toISOString(), true);
               downloadCsv(
-                'sunmedx-compliance-clauses.csv',
-                ['Standard', 'Clause ID', 'Clause Name', 'Required Evidence', 'Evidence Linked', 'Status'],
-                displayedRecords.map((r) => [
-                  r.standard,
-                  r.clauseId,
-                  r.clauseName,
-                  r.requiredEvidence || '',
-                  r.evidenceLinked || r.gapSummary || '',
-                  r.status,
+                `sunmedx-nabh-readiness-${formatIstDate(new Date().toISOString())}.csv`,
+                ['Readiness Area', 'Description', 'Status', 'Coverage', 'Specific Gap', 'Exported At (IST)'],
+                report.areas.map((a) => [
+                  a.name,
+                  a.description,
+                  a.status,
+                  a.countLabel,
+                  a.gapSummary,
+                  exportedAtIst,
                 ])
-              )
-            }
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+              );
+            }}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
           >
             <Download className="h-3.5 w-3.5" />
-            Export CSV
+            Export CSV (IST)
+          </button>
+          <button
+            type="button"
+            onClick={() => navigate('/compliance/binder')}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+          >
+            <ExternalLink className="h-3.5 w-3.5" />
+            Preview NABH Evidence Pack
+          </button>
+          <button
+            type="button"
+            data-testid="generate-audit-binder-btn"
+            onClick={() => void handleGenerateEvidencePack()}
+            className="inline-flex items-center gap-2 rounded-lg bg-[#1D9E75] px-4 py-2 text-xs font-semibold text-white hover:bg-[#178562]"
+          >
+            <FileCheck2 className="h-4 w-4" />
+            Generate NABH Evidence Pack
           </button>
         </div>
       </div>
 
-      {/* Top Section — Four Score Cards Side by Side: NABH | JCI | TJC | CDSCO */}
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        {quadrantCards.map((st) => {
-          const stTone = getToneStyles(st.score);
-          const isActive = standard === st.standard;
+      {/* Internal readiness indicator */}
+      <div className="rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900">
+        <div className="flex flex-col justify-between gap-6 lg:flex-row lg:items-center">
+          <div>
+            <div className="flex items-center gap-2">
+              <ShieldCheck className="h-5 w-5 text-[#1D9E75]" />
+              <h2 className="font-display text-lg font-bold text-slate-900 dark:text-slate-100">
+                {NABH_INDICATOR_TITLE}
+              </h2>
+            </div>
+            <p className="mt-1 text-sm text-slate-600 dark:text-slate-300">
+              {NABH_INDICATOR_NOTE}
+            </p>
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+              {NABH_STANDARD_TITLE} · Live status derived from equipment, PM, calibration, call log, CAPA & technician records.
+            </p>
+          </div>
+
+          <div className="grid grid-cols-3 gap-3 sm:min-w-[340px]">
+            <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 px-4 py-3 text-center dark:border-emerald-900/60 dark:bg-emerald-950/30">
+              <p className="font-mono text-2xl font-bold text-[#1D9E75] tabular-nums dark:text-emerald-400">
+                {readyCount}
+              </p>
+              <p className="text-xs font-semibold text-emerald-800 dark:text-emerald-300">Ready</p>
+            </div>
+            <div className="rounded-xl border border-amber-200 bg-amber-50/70 px-4 py-3 text-center dark:border-amber-900/60 dark:bg-amber-950/30">
+              <p className="font-mono text-2xl font-bold text-amber-600 tabular-nums dark:text-amber-400">
+                {partialCount}
+              </p>
+              <p className="text-xs font-semibold text-amber-800 dark:text-amber-300">Partial</p>
+            </div>
+            <div className="rounded-xl border border-rose-200 bg-rose-50/70 px-4 py-3 text-center dark:border-rose-900/60 dark:bg-rose-950/30">
+              <p className="font-mono text-2xl font-bold text-rose-600 tabular-nums dark:text-rose-400">
+                {gapCount}
+              </p>
+              <p className="text-xs font-semibold text-rose-800 dark:text-rose-300">Gap</p>
+            </div>
+          </div>
+        </div>
+
+        {/* Visual Area Strip (no percentage) */}
+        <div className="mt-5 flex h-2.5 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
+          <div
+            className="bg-[#1D9E75] transition-all"
+            style={{ width: `${(readyCount / Math.max(1, totalAreas)) * 100}%` }}
+            title={`Ready: ${readyCount} of ${totalAreas}`}
+          />
+          <div
+            className="bg-amber-500 transition-all"
+            style={{ width: `${(partialCount / Math.max(1, totalAreas)) * 100}%` }}
+            title={`Partial: ${partialCount} of ${totalAreas}`}
+          />
+          <div
+            className="bg-rose-500 transition-all"
+            style={{ width: `${(gapCount / Math.max(1, totalAreas)) * 100}%` }}
+            title={`Gap: ${gapCount} of ${totalAreas}`}
+          />
+        </div>
+      </div>
+
+      {/* 6 NABH Readiness Areas */}
+      <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+        {(report?.areas ?? []).map((area) => {
+          const st = getAreaStatusStyles(area.status);
+          const StatusIcon = st.icon;
+          const progressWidth =
+            area.totalCount > 0 ? Math.min(100, Math.round((area.linkedCount / area.totalCount) * 100)) : 0;
           return (
-            <button
-              key={st.standard}
-              type="button"
-              data-testid={`standard-card-${st.standard}`}
-              onClick={() => navigate(isActive ? '/compliance' : `/compliance/${st.standard}`)}
-              className={`flex items-center justify-between gap-4 rounded-xl border p-5 text-left transition ${
-                isActive
-                  ? 'border-[#1D9E75] bg-emerald-50/40 dark:bg-emerald-950/20'
-                  : 'border-slate-200 bg-white hover:border-slate-300 dark:border-slate-800 dark:bg-slate-900'
-              }`}
+            <div
+              key={area.id}
+              data-testid={`nabh-area-${area.key}`}
+              className={`flex flex-col justify-between rounded-xl border border-slate-200 border-l-4 ${st.border} bg-white p-5 transition-shadow hover:shadow-sm dark:border-slate-800 dark:bg-slate-900`}
             >
-              <div className="min-w-0">
-                <div className="flex items-center gap-2">
-                  <span className="font-mono text-sm font-bold text-slate-900 dark:text-slate-100">
-                    {st.standard}
+              <div>
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <h3 className="font-display text-base font-bold text-slate-900 dark:text-slate-100">
+                      {area.name}
+                    </h3>
+                    <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">{area.description}</p>
+                  </div>
+                  <span
+                    className={`inline-flex shrink-0 items-center gap-1 rounded-md border px-2.5 py-1 text-xs font-semibold ${st.badge}`}
+                  >
+                    <StatusIcon className={`h-3.5 w-3.5 ${st.iconColor}`} />
+                    {area.status}
                   </span>
-                  <span className={`h-2 w-2 rounded-full ${stTone.bar}`} />
                 </div>
-                <p className={`mt-1.5 text-xs font-semibold ${stTone.text}`}>{stTone.label}</p>
-                <p className="mt-2 text-xs text-slate-500 dark:text-slate-400">
-                  {st.gapsCount} {st.gapsCount === 1 ? 'clause' : 'clauses'} with gaps
-                </p>
+
+                <div className="mt-4 flex items-center justify-between text-xs">
+                  <span className="font-mono font-semibold text-slate-800 dark:text-slate-200">
+                    {area.countLabel}
+                  </span>
+                  <span className="text-[11px] text-slate-400">
+                    Checked {formatIstDateTime(area.lastCheckedAt, true)}
+                  </span>
+                </div>
+                <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
+                  <div className={`h-full rounded-full ${st.bar}`} style={{ width: `${progressWidth}%` }} />
+                </div>
+
+                <div className="mt-4 rounded-lg bg-slate-50 px-3.5 py-2.5 text-xs dark:bg-slate-800/60">
+                  <span className="font-semibold text-slate-700 dark:text-slate-200">
+                    {area.gapItems.length > 0 ? 'Specific gap: ' : 'Status note: '}
+                  </span>
+                  <span className="text-slate-600 dark:text-slate-300">{area.gapSummary}</span>
+                  {area.gapItems.length > 0 && (
+                    <div className="mt-2 flex flex-wrap gap-1.5">
+                      {area.gapItems.map((item) =>
+                        item.linkPath ? (
+                          <button
+                            key={item.label}
+                            type="button"
+                            onClick={() => navigate(item.linkPath!)}
+                            className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-0.5 font-mono text-[11px] font-medium text-[#211D70] hover:border-[#211D70] dark:border-slate-700 dark:bg-slate-900 dark:text-amber-400"
+                          >
+                            {item.label} →
+                          </button>
+                        ) : (
+                          <span
+                            key={item.label}
+                            className="inline-flex rounded border border-slate-200 bg-white px-2 py-0.5 font-mono text-[11px] text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
+                          >
+                            {item.label}
+                          </span>
+                        )
+                      )}
+                    </div>
+                  )}
+                </div>
               </div>
-              <ScoreRing score={st.score} size={72} strokeWidth={7} />
-            </button>
+
+              <div className="mt-4 flex items-center justify-between border-t border-slate-100 pt-3 text-xs dark:border-slate-800">
+                <span className="text-slate-500 dark:text-slate-400">
+                  {area.evidenceWorkOrderIds.length +
+                    area.evidenceCalibrationIds.length +
+                    area.evidenceCallLogIds.length}{' '}
+                  linked records
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setInspectedArea(area)}
+                  className="font-semibold text-[#1D9E75] hover:underline"
+                >
+                  Inspect Evidence →
+                </button>
+              </div>
+            </div>
           );
         })}
       </div>
 
-      {/* Overall Readiness: Large Central Donut Chart + Breakdown Legend + Generate Audit Binder CTA */}
-      <div className="rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900">
-        <div className="flex flex-col items-center justify-between gap-6 lg:flex-row">
-          <div className="flex flex-col items-center gap-6 sm:flex-row">
-            <svg
-              width={donutSize}
-              height={donutSize}
-              viewBox={`0 0 ${donutSize} ${donutSize}`}
-              className="shrink-0"
-              aria-label={`Overall readiness ${score}%`}
-            >
-              <circle
-                cx={donutSize / 2}
-                cy={donutSize / 2}
-                r={donutRadius}
-                fill="none"
-                stroke="currentColor"
-                strokeWidth={donutStroke}
-                className="text-slate-100 dark:text-slate-800"
-              />
-              {compliantLen > 0 && (
-                <circle
-                  cx={donutSize / 2}
-                  cy={donutSize / 2}
-                  r={donutRadius}
-                  fill="none"
-                  stroke="#1D9E75"
-                  strokeWidth={donutStroke}
-                  strokeDasharray={`${compliantLen} ${donutCircumference}`}
-                  strokeDashoffset={0}
-                  transform={`rotate(-90 ${donutSize / 2} ${donutSize / 2})`}
-                />
-              )}
-              {partialLen > 0 && (
-                <circle
-                  cx={donutSize / 2}
-                  cy={donutSize / 2}
-                  r={donutRadius}
-                  fill="none"
-                  stroke="#D97706"
-                  strokeWidth={donutStroke}
-                  strokeDasharray={`${partialLen} ${donutCircumference}`}
-                  strokeDashoffset={-compliantLen}
-                  transform={`rotate(-90 ${donutSize / 2} ${donutSize / 2})`}
-                />
-              )}
-              {gapLen > 0 && (
-                <circle
-                  cx={donutSize / 2}
-                  cy={donutSize / 2}
-                  r={donutRadius}
-                  fill="none"
-                  stroke="#E11D48"
-                  strokeWidth={donutStroke}
-                  strokeDasharray={`${gapLen} ${donutCircumference}`}
-                  strokeDashoffset={-(compliantLen + partialLen)}
-                  transform={`rotate(-90 ${donutSize / 2} ${donutSize / 2})`}
-                />
-              )}
-              <text
-                x={donutSize / 2}
-                y={donutSize / 2 - 2}
-                textAnchor="middle"
-                className="fill-slate-900 font-mono text-3xl font-bold dark:fill-slate-100"
-              >
-                {score}%
-              </text>
-              <text
-                x={donutSize / 2}
-                y={donutSize / 2 + 16}
-                textAnchor="middle"
-                className="fill-slate-500 text-[10px] font-semibold uppercase tracking-wider dark:fill-slate-400"
-              >
-                Readiness
-              </text>
-            </svg>
-
-            <div className="space-y-3">
-              <div>
-                <p className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                  Combined Hospital Accreditation Readiness
-                </p>
-                <div className="mt-1 flex items-center gap-2.5">
-                  <span className="font-mono text-xl font-bold text-slate-900 dark:text-slate-100">
-                    {compliantClauses} / {summary?.totalClauses ?? 0} Clauses Compliant
-                  </span>
-                  <span className={`rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${overallTone.badge}`}>
-                    {overallTone.label}
-                  </span>
-                </div>
-              </div>
-
-              {/* Breakdown Legend */}
-              <div className="flex flex-wrap items-center gap-5 text-xs">
-                <div className="flex items-center gap-2">
-                  <span className="h-3 w-3 rounded-sm bg-[#1D9E75]" />
-                  <span className="font-medium text-slate-700 dark:text-slate-200">
-                    Compliant: <strong className="font-mono">{compliantClauses}</strong>
-                  </span>
-                </div>
-                <div className="flex items-center gap-2">
-                  <span className="h-3 w-3 rounded-sm bg-amber-500" />
-                  <span className="font-medium text-slate-700 dark:text-slate-200">
-                    Partial: <strong className="font-mono">{partialClauses}</strong>
-                  </span>
-                </div>
-                <div className="flex items-center gap-2">
-                  <span className="h-3 w-3 rounded-sm bg-rose-600" />
-                  <span className="font-medium text-slate-700 dark:text-slate-200">
-                    Gap: <strong className="font-mono">{gapClauses}</strong>
-                  </span>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <div className="flex flex-col items-stretch gap-2 sm:flex-row sm:items-center shrink-0">
-            <select
-              aria-label="Select Audit Binder standard"
-              value={binderStandard}
-              onChange={(e) => setBinderStandard(e.target.value)}
-              className="rounded-lg border border-slate-200 bg-white px-3 py-2.5 font-mono text-xs font-semibold text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
-            >
-              <option value="NABH">NABH Binder</option>
-              <option value="JCI">JCI Binder</option>
-              <option value="TJC">TJC Binder</option>
-              <option value="CDSCO">CDSCO Binder</option>
-              <option value="ALL">All Standards</option>
-            </select>
-
-            <button
-              type="button"
-              disabled={generatingBinder}
-              onClick={handleGenerateAuditBinder}
-              className="inline-flex items-center justify-center gap-2 rounded-lg bg-[#1D9E75] px-5 py-2.5 text-sm font-semibold text-white shadow-xs transition hover:bg-[#178562] whitespace-nowrap disabled:opacity-60"
-            >
-              <Download className="h-4 w-4" />
-              Generate Audit Binder
-            </button>
-          </div>
-        </div>
+      {/* Footer Disclaimer */}
+      <div className="rounded-xl border border-slate-200 bg-slate-50 px-5 py-3.5 text-xs text-slate-600 dark:border-slate-800 dark:bg-slate-900/60 dark:text-slate-400">
+        {NABH_DISCLAIMER}
       </div>
 
-      {/* Clause Status Table */}
-      <div className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-        <div className="flex items-center justify-between border-b border-slate-200 px-5 py-3.5 dark:border-slate-800">
-          <div className="flex items-center gap-2">
-            <ShieldCheck className="h-4 w-4 text-[#1D9E75]" />
-            <h2 className="font-display text-sm font-bold text-slate-900 dark:text-slate-100">
-              Clause Status Matrix {standard ? `· ${standard}` : '· All Accreditation Standards'}
-            </h2>
-          </div>
-          {standard && (
-            <button
-              type="button"
-              onClick={() => navigate('/compliance')}
-              className="text-xs font-semibold text-[#1D9E75] hover:underline"
-            >
-              Show All Standards
-            </button>
-          )}
-        </div>
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-sm">
-            <thead className="border-b border-slate-200 bg-slate-50/80 text-xs font-semibold text-slate-500 dark:border-slate-800 dark:bg-slate-800/60 dark:text-slate-400">
-              <tr>
-                <th className="px-4 py-3">Standard</th>
-                <th className="px-4 py-3">Clause ID</th>
-                <th className="px-4 py-3">Clause Name</th>
-                <th className="px-4 py-3">Required Evidence</th>
-                <th className="px-4 py-3">Evidence Linked</th>
-                <th className="px-4 py-3">Status</th>
-                <th className="px-4 py-3 text-right">Action</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-              {displayedRecords.map((rec) => (
-                <tr key={rec.id} className="hover:bg-slate-50/80 dark:hover:bg-slate-800/40">
-                  <td className="px-4 py-3 font-mono text-xs font-bold text-slate-700 whitespace-nowrap dark:text-slate-200">
-                    {rec.standard}
-                  </td>
-                  <td className="px-4 py-3 font-mono text-xs font-semibold text-slate-600 whitespace-nowrap dark:text-slate-300">
-                    {rec.clauseId}
-                  </td>
-                  <td className="px-4 py-3 text-sm font-medium text-slate-900 dark:text-slate-100">
-                    {rec.clauseName}
-                  </td>
-                  <td className="px-4 py-3 text-xs text-slate-600 dark:text-slate-300">
-                    {rec.requiredEvidence || 'Signed PM & calibration logs'}
-                  </td>
-                  <td className="px-4 py-3 text-xs">
-                    <div
-                      className={`font-semibold ${
-                        rec.status === 'GAP'
-                          ? 'text-rose-700 dark:text-rose-400'
-                          : rec.status === 'PENDING'
-                            ? 'text-amber-700 dark:text-amber-400'
-                            : 'text-emerald-700 dark:text-emerald-400'
-                      }`}
-                    >
-                      {rec.evidenceLinked ||
-                        `${rec.evidenceWorkOrderIds.length} WOs · ${rec.evidenceCalibrationIds.length} Calibrations`}
-                    </div>
-                    {rec.gapSummary && rec.gapSummary !== 'None' && (
-                      <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-                        {rec.gapSummary}
-                      </div>
-                    )}
-                  </td>
-                  <td className="px-4 py-3 text-xs whitespace-nowrap">
-                    {rec.status === 'COMPLIANT' ? (
-                      <span className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 font-semibold text-emerald-700 dark:border-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300">
-                        <CheckCircle2 className="h-3.5 w-3.5" />
-                        Compliant
-                      </span>
-                    ) : rec.status === 'PENDING' ? (
-                      <span className="inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2.5 py-0.5 font-semibold text-amber-700 dark:border-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
-                        <AlertTriangle className="h-3.5 w-3.5" />
-                        Partial
-                      </span>
-                    ) : (
-                      <span className="inline-flex items-center gap-1 rounded-full border border-rose-200 bg-rose-50 px-2.5 py-0.5 font-semibold text-rose-700 dark:border-rose-900 dark:bg-rose-950/60 dark:text-rose-300">
-                        <XCircle className="h-3.5 w-3.5" />
-                        Gap
-                      </span>
-                    )}
-                  </td>
-                  <td className="px-4 py-3 text-right whitespace-nowrap">
-                    <div className="inline-flex items-center justify-end gap-2">
-                      {canEdit && (
-                        <select
-                          aria-label={`Set compliance status for ${rec.clauseId}`}
-                          value={rec.status}
-                          onChange={(e) =>
-                            handleToggleClauseStatus(rec, e.target.value as ComplianceRecord['status'])
-                          }
-                          className="rounded-md border border-slate-200 bg-white px-2 py-1 text-xs dark:border-slate-700 dark:bg-slate-800"
-                        >
-                          <option value="COMPLIANT">Compliant</option>
-                          <option value="PENDING">Partial</option>
-                          <option value="GAP">Gap</option>
-                        </select>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => setInspectedClause(rec)}
-                        className="rounded-md border border-slate-200 px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
-                      >
-                        Inspect
-                      </button>
-                    </div>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      {/* Progress Bar Modal while Generating Audit Binder */}
-      {showBinderModal && (
+      {/* Area Evidence Drawer Modal */}
+      {inspectedArea && (
         <div
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="audit-binder-modal-title"
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs"
+          onClick={() => setInspectedArea(null)}
         >
-          <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-xl dark:border-slate-800 dark:bg-slate-900">
-            <div className="flex items-start justify-between gap-3">
-              <div className="flex items-center gap-2.5">
-                <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-emerald-50 text-[#1D9E75] dark:bg-emerald-950/60">
-                  <FileCheck2 className="h-5 w-5" />
-                </div>
-                <div>
-                  <h3
-                    id="audit-binder-modal-title"
-                    className="font-display text-base font-bold text-slate-900 dark:text-slate-100"
-                  >
-                    {generatingBinder ? 'Generating Audit Binder' : 'Audit Binder Generated'}
-                  </h3>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">
-                    Standard: <span className="font-mono font-semibold">{binderStandard}</span>
-                  </p>
-                </div>
+          <div
+            className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl dark:border-slate-800 dark:bg-slate-900"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3 border-b border-slate-100 pb-4 dark:border-slate-800">
+              <div>
+                <span className="font-mono text-xs font-semibold text-[#1D9E75]">
+                  NABH 6th Edition · {inspectedArea.countLabel}
+                </span>
+                <h2 className="mt-1 font-display text-lg font-bold text-slate-900 dark:text-slate-100">
+                  {inspectedArea.name}
+                </h2>
+                <p className="mt-0.5 text-xs text-slate-500">{inspectedArea.description}</p>
               </div>
-              {!generatingBinder && (
-                <button
-                  type="button"
-                  aria-label="Close modal"
-                  onClick={() => setShowBinderModal(false)}
-                  className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800"
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              )}
-            </div>
-
-            <div className="mt-5" data-testid="audit-binder-progress">
-              <div className="flex items-center justify-between text-xs">
-                <span className="font-medium text-slate-700 dark:text-slate-200">{binderStage}</span>
-                <span className="font-mono font-bold text-[#1D9E75] tabular-nums">{binderProgress}%</span>
-              </div>
-              <div
-                role="progressbar"
-                aria-valuenow={binderProgress}
-                aria-valuemin={0}
-                aria-valuemax={100}
-                className="mt-2.5 h-2.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800"
+              <button
+                type="button"
+                onClick={() => setInspectedArea(null)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
               >
-                <div
-                  className="h-full rounded-full bg-[#1D9E75] transition-all duration-300"
-                  style={{ width: `${binderProgress}%` }}
-                />
-              </div>
+                <X className="h-5 w-5" />
+              </button>
             </div>
 
-            {generatedFileName && (
-              <div className="mt-4 rounded-lg border border-emerald-200 bg-emerald-50/70 px-3.5 py-2.5 text-xs text-emerald-900 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-200">
-                Downloaded <span className="font-mono font-semibold">{generatedFileName}</span>
+            <div className="mt-4 space-y-4 text-xs">
+              <div className="rounded-lg bg-slate-50 p-3 dark:bg-slate-800/60">
+                <p className="font-semibold text-slate-700 dark:text-slate-300">Gap Assessment</p>
+                <p className="mt-1 text-slate-600 dark:text-slate-400">{inspectedArea.gapSummary}</p>
               </div>
-            )}
 
-            <div className="mt-6 flex flex-wrap items-center justify-end gap-2">
-              {!generatingBinder && lastBinderPayload && (
-                <button
-                  type="button"
-                  onClick={() => void buildAuditBinderPdf(lastBinderPayload, binderStandard)}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200"
-                >
-                  <Download className="h-3.5 w-3.5" />
-                  Download Again
-                </button>
-              )}
-              {!generatingBinder && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setShowBinderModal(false);
-                    navigate('/compliance/binder');
-                  }}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#1D9E75] px-4 py-2 text-xs font-semibold text-white hover:bg-[#178562]"
-                >
-                  <ExternalLink className="h-3.5 w-3.5" />
-                  Preview Binder Online
-                </button>
-              )}
-              {!generatingBinder && (
-                <button
-                  type="button"
-                  onClick={() => setShowBinderModal(false)}
-                  className="rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300"
-                >
-                  Close
-                </button>
-              )}
+              <div>
+                <p className="font-semibold text-slate-700 dark:text-slate-300">
+                  Linked Records & Direct Navigation
+                </p>
+                <div className="mt-2 flex flex-wrap gap-2">
+                  {inspectedArea.gapItems.map((item) =>
+                    item.linkPath ? (
+                      <button
+                        key={item.label}
+                        type="button"
+                        onClick={() => {
+                          setInspectedArea(null);
+                          navigate(item.linkPath!);
+                        }}
+                        className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 font-mono text-xs font-semibold text-rose-700 hover:bg-rose-100 dark:border-rose-900 dark:bg-rose-950/50 dark:text-rose-300"
+                      >
+                        {item.label} →
+                      </button>
+                    ) : null
+                  )}
+                  {inspectedArea.evidenceWorkOrderIds.map((woId) => (
+                    <button
+                      key={woId}
+                      type="button"
+                      onClick={() => {
+                        setInspectedArea(null);
+                        navigate(`/work-orders/${woId}`);
+                      }}
+                      className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-mono text-xs font-semibold text-[#1D9E75] hover:border-[#1D9E75] dark:border-slate-700 dark:bg-slate-800"
+                    >
+                      {woId.toUpperCase()} →
+                    </button>
+                  ))}
+                  {inspectedArea.evidenceCalibrationIds.map((calId) => (
+                    <button
+                      key={calId}
+                      type="button"
+                      onClick={() => {
+                        setInspectedArea(null);
+                        navigate(`/calibration/${calId}`);
+                      }}
+                      className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-mono text-xs font-semibold text-amber-600 hover:border-amber-500 dark:border-slate-700 dark:bg-slate-800"
+                    >
+                      {calId.toUpperCase()} →
+                    </button>
+                  ))}
+                  {inspectedArea.evidenceCallLogIds.map((clId) => (
+                    <button
+                      key={clId}
+                      type="button"
+                      onClick={() => {
+                        setInspectedArea(null);
+                        navigate(`/call-log/${clId}`);
+                      }}
+                      className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-mono text-xs font-semibold text-[#211D70] hover:border-[#211D70] dark:border-slate-700 dark:bg-slate-800 dark:text-indigo-300"
+                    >
+                      {clId} →
+                    </button>
+                  ))}
+                  {inspectedArea.key === 'inventory_logs' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setInspectedArea(null);
+                        navigate('/assets');
+                      }}
+                      className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-mono text-xs font-semibold text-[#1D9E75] hover:border-[#1D9E75] dark:border-slate-700 dark:bg-slate-800"
+                    >
+                      Open Equipment Register →
+                    </button>
+                  )}
+                  {inspectedArea.key === 'staff_competency' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setInspectedArea(null);
+                        navigate('/compliance/binder');
+                      }}
+                      className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-mono text-xs font-semibold text-[#1D9E75] hover:border-[#1D9E75] dark:border-slate-700 dark:bg-slate-800"
+                    >
+                      View Staff Qualifications →
+                    </button>
+                  )}
+                </div>
+              </div>
             </div>
           </div>
         </div>
       )}
 
-      {/* Clause Evidence Inspection Modal */}
-      {inspectedClause && (
+      {/* NABH Evidence Pack Export Modal */}
+      {showPackModal && (
         <div
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="clause-inspect-title"
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs"
+          onClick={() => !generatingPack && setShowPackModal(false)}
         >
-          <div className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white p-6 shadow-xl dark:border-slate-800 dark:bg-slate-900">
-            <div className="flex items-start justify-between gap-3">
-              <div>
-                <span className="font-mono text-xs font-bold text-[#1D9E75]">
-                  {inspectedClause.standard} · {inspectedClause.clauseId}
-                </span>
-                <h3
-                  id="clause-inspect-title"
-                  className="mt-1 font-display text-base font-bold text-slate-900 dark:text-slate-100"
+          <div
+            data-testid="audit-binder-modal"
+            className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl dark:border-slate-800 dark:bg-slate-900"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2.5">
+                <FileCheck2 className="h-5 w-5 text-[#1D9E75]" />
+                <h2 className="font-display text-lg font-bold text-slate-900 dark:text-slate-100">
+                  NABH Evidence Pack Export
+                </h2>
+              </div>
+              {!generatingPack && (
+                <button
+                  type="button"
+                  onClick={() => setShowPackModal(false)}
+                  className="rounded-lg p-1 text-slate-400 hover:bg-slate-100"
                 >
-                  {inspectedClause.clauseName}
-                </h3>
-              </div>
-              <button
-                type="button"
-                aria-label="Close evidence dialog"
-                onClick={() => setInspectedClause(null)}
-                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800"
-              >
-                <X className="h-4 w-4" />
-              </button>
+                  <X className="h-5 w-5" />
+                </button>
+              )}
             </div>
 
-            <div className="mt-4 space-y-3 text-xs">
-              <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-800/50">
-                <p className="font-semibold text-slate-500">Required Evidence</p>
-                <p className="mt-1 text-slate-800 dark:text-slate-200">
-                  {inspectedClause.requiredEvidence || 'Signed PM & calibration logs'}
-                </p>
+            <div className="mt-4 space-y-3">
+              <div className="flex items-center justify-between text-xs font-medium text-slate-600 dark:text-slate-300">
+                <span>{packStage}</span>
+                <span className="font-mono font-bold text-[#1D9E75]">{packProgress}%</span>
               </div>
-              <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-800/50">
-                <p className="font-semibold text-slate-500">Evidence Linked</p>
-                <p className="mt-1 font-semibold text-slate-900 dark:text-slate-100">
-                  {inspectedClause.evidenceLinked || 'Verified in audit log'}
-                </p>
-                {inspectedClause.gapSummary && (
-                  <p className="mt-1 text-slate-600 dark:text-slate-400">{inspectedClause.gapSummary}</p>
-                )}
-              </div>
-              <div className="flex flex-wrap gap-2">
-                {inspectedClause.evidenceWorkOrderIds.map((woId) => (
-                  <button
-                    key={woId}
-                    type="button"
-                    onClick={() => {
-                      setInspectedClause(null);
-                      navigate(`/work-orders/${woId}`);
-                    }}
-                    className="rounded-md border border-slate-200 px-2.5 py-1 font-mono font-semibold text-[#1D9E75] hover:bg-emerald-50 dark:border-slate-700"
-                  >
-                    WO: {woId.toUpperCase()} →
-                  </button>
-                ))}
-                {inspectedClause.evidenceCalibrationIds.map((calId) => (
-                  <button
-                    key={calId}
-                    type="button"
-                    onClick={() => {
-                      setInspectedClause(null);
-                      navigate(`/calibration/${calId}`);
-                    }}
-                    className="rounded-md border border-slate-200 px-2.5 py-1 font-mono font-semibold text-blue-600 hover:bg-blue-50 dark:border-slate-700"
-                  >
-                    CAL: {calId.toUpperCase()} →
-                  </button>
-                ))}
+              <div className="h-2.5 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
+                <div
+                  className="h-full rounded-full bg-[#1D9E75] transition-all duration-300"
+                  style={{ width: `${packProgress}%` }}
+                />
               </div>
             </div>
 
-            <div className="mt-6 flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => {
-                  setInspectedClause(null);
-                  navigate('/compliance/binder');
-                }}
-                className="rounded-lg bg-[#1D9E75] px-4 py-2 text-xs font-semibold text-white hover:bg-[#178562]"
-              >
-                Open Full Audit Binder
-              </button>
-              <button
-                type="button"
-                onClick={() => setInspectedClause(null)}
-                className="rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200"
-              >
-                Close
-              </button>
-            </div>
+            {generatedFileName && lastPackPayload && (
+              <div className="mt-5 space-y-4">
+                <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-4 text-xs dark:border-emerald-900 dark:bg-emerald-950/30">
+                  <p className="font-semibold text-emerald-800 dark:text-emerald-300">
+                    NABH Evidence Pack Compiled & Downloaded ({formatIstDateTime(lastPackPayload.generatedAt, true)})
+                  </p>
+                  <p className="mt-1 font-mono text-slate-700 dark:text-slate-300">{generatedFileName}</p>
+                  <div className="mt-2 grid grid-cols-2 gap-2 text-[11px] text-slate-600 dark:text-slate-400">
+                    <span>• Equipment Register: {lastPackPayload.assets?.length ?? 0}</span>
+                    <span>• PM Schedules: {lastPackPayload.pmEvidence.length}</span>
+                    <span>• Calibration Certs: {lastPackPayload.calibrations.length}</span>
+                    <span>• Breakdown Calls: {lastPackPayload.callLogSummary?.recentCalls.length ?? 0}</span>
+                    <span>• CAPA Records: {lastPackPayload.capaRecords.length}</span>
+                    <span>• Staff Qualifications: {lastPackPayload.technicians.length}</span>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void buildAuditBinderPdf(lastPackPayload, 'NABH')}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    Download Again
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowPackModal(false);
+                      navigate('/compliance/binder');
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#1D9E75] px-4 py-2 text-xs font-semibold text-white hover:bg-[#178562]"
+                  >
+                    Open Printable Pack View
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}

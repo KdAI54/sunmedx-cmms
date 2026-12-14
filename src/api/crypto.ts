@@ -230,12 +230,18 @@ const TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
 export async function signSessionTokenPortable(
   userId: string,
   role: UserRole,
-  configuredSecret?: string
+  configuredSecret?: string,
+  maxExpMs?: number
 ): Promise<string> {
+  const defaultExp = Date.now() + TOKEN_TTL_MS;
+  const exp =
+    typeof maxExpMs === 'number' && Number.isFinite(maxExpMs)
+      ? Math.min(defaultExp, maxExpMs)
+      : defaultExp;
   const payload: SessionTokenPayload = {
     sub: userId,
     role,
-    exp: Date.now() + TOKEN_TTL_MS,
+    exp,
   };
   const encoded = toBase64Url(encoder.encode(JSON.stringify(payload)));
   const key = await importHmacKey(getEffectiveSessionSecret(configuredSecret));

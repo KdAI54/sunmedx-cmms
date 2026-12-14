@@ -23,6 +23,7 @@ import type {
   LeadsSummary,
   UserRole,
 } from '../types/cmms';
+import { formatIstDate, formatIstDateTime } from '../utils/istDate';
 
 const STATUS_TABS: Array<{ value: 'ALL' | LeadStatus; label: string }> = [
   { value: 'ALL', label: 'All Leads' },
@@ -488,7 +489,7 @@ export const LeadsInboxPage: React.FC<LeadsInboxPageProps> = ({ onConvertLead, r
                           <span className={`font-medium ${emailMeta.className}`}>{emailMeta.label}</span>
                         </td>
                         <td className="px-4 py-3 text-right font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap">
-                          {new Date(lead.createdAt).toLocaleDateString()}
+                          {formatIstDate(lead.createdAt)}
                         </td>
                       </tr>
                     );
@@ -751,7 +752,7 @@ export const LeadsInboxPage: React.FC<LeadsInboxPageProps> = ({ onConvertLead, r
                               {item.authorName}
                             </span>
                             <span className="font-mono text-[10px] tabular-nums text-slate-400">
-                              {new Date(item.createdAt).toLocaleString()}
+                              {formatIstDateTime(item.createdAt, true)}
                             </span>
                           </div>
                           <p className="mt-1 leading-relaxed text-slate-700 dark:text-slate-300">

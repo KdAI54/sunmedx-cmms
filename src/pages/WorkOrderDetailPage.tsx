@@ -49,6 +49,7 @@ import {
   parsePartsUsed,
   serializePartsUsed,
 } from '../utils/cmmsRules';
+import { addDaysToIstDateKey, formatIstDateTime, getIstDateKey } from '../utils/istDate';
 
 const STEPS: Array<{ status: WorkOrderStatus; label: string }> = [
   { status: 'OPEN', label: 'OPEN' },
@@ -67,19 +68,12 @@ interface WorkOrderDetailResponse {
 
 function formatDateInput(isoOrDate?: string | null): string {
   if (!isoOrDate) return '';
-  return isoOrDate.slice(0, 10);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(isoOrDate.trim())) return isoOrDate.trim();
+  return getIstDateKey(isoOrDate);
 }
 
 function formatDateTime(iso?: string | null): string {
-  if (!iso) return '—';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso.slice(0, 16).replace('T', ' ');
-  const yyyy = d.getFullYear();
-  const mm = String(d.getMonth() + 1).padStart(2, '0');
-  const dd = String(d.getDate()).padStart(2, '0');
-  const hh = String(d.getHours()).padStart(2, '0');
-  const min = String(d.getMinutes()).padStart(2, '0');
-  return `${yyyy}-${mm}-${dd} ${hh}:${min}`;
+  return formatIstDateTime(iso, true);
 }
 
 export const WorkOrderDetailPage: React.FC<{ workOrderId: string }> = ({ workOrderId }) => {
@@ -145,8 +139,8 @@ export const WorkOrderDetailPage: React.FC<{ workOrderId: string }> = ({ workOrd
         setEffectivenessCheckDue(formatDateInput(res.capa.effectivenessCheckDue));
         setEffectivenessResult(res.capa.effectivenessResult ?? '');
       } else {
-        const todayPlus7 = new Date(Date.now() + 7 * 86400_000).toISOString().slice(0, 10);
-        const todayPlus14 = new Date(Date.now() + 14 * 86400_000).toISOString().slice(0, 10);
+        const todayPlus7 = addDaysToIstDateKey(7);
+        const todayPlus14 = addDaysToIstDateKey(14);
         setWhy1('');
         setWhy2('');
         setWhy3('');

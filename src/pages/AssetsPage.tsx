@@ -10,6 +10,7 @@ import {
 import { useAuth } from '../context/AuthContext';
 import type { Asset, Department } from '../types/cmms';
 import { downloadCsv } from '../utils/csvExport';
+import { formatIstDate } from '../utils/istDate';
 
 type SortKey = 'name' | 'riskScore' | 'criticality' | 'status';
 type StatusFilter = 'ALL' | 'ACTIVE' | 'CLINICALLY_BLOCKED' | 'UNDER_MAINTENANCE';
@@ -117,8 +118,8 @@ export const AssetsPage: React.FC = () => {
                   'Department',
                   'Criticality',
                   'Risk Score',
-                  'Last PM',
-                  'Cal. Due',
+                  'Last PM (IST)',
+                  'Cal. Due (IST)',
                   'Status',
                 ],
                 filtered.map((a) => [
@@ -129,8 +130,8 @@ export const AssetsPage: React.FC = () => {
                   a.departmentName || a.departmentId,
                   a.criticality,
                   a.riskScore,
-                  a.lastPmDate ? a.lastPmDate.slice(0, 10) : '',
-                  a.calibrationDueDate ? a.calibrationDueDate.slice(0, 10) : '',
+                  a.lastPmDate ? formatIstDate(a.lastPmDate) : '',
+                  a.calibrationDueDate ? formatIstDate(a.calibrationDueDate) : '',
                   a.status,
                 ])
               )
@@ -352,7 +353,7 @@ export const AssetsPage: React.FC = () => {
                         <RiskScoreBadge score={asset.riskScore} />
                       </td>
                       <td className="px-3 py-3 font-mono text-xs text-slate-600 tabular-nums whitespace-nowrap dark:text-slate-400">
-                        {asset.lastPmDate ? asset.lastPmDate.slice(0, 10) : '—'}
+                        {asset.lastPmDate ? formatIstDate(asset.lastPmDate) : '—'}
                       </td>
                       <td className="px-3 py-3 font-mono text-xs tabular-nums whitespace-nowrap">
                         {asset.calibrationDueDate ? (
@@ -363,7 +364,7 @@ export const AssetsPage: React.FC = () => {
                                 : 'text-slate-600 dark:text-slate-400'
                             }
                           >
-                            {asset.calibrationDueDate.slice(0, 10)}
+                            {formatIstDate(asset.calibrationDueDate)}
                           </span>
                         ) : (
                           <span className="text-slate-400">—</span>

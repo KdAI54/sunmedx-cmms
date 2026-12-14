@@ -29,6 +29,7 @@ import type {
 import { buildCallLogRegisterPdf } from '../utils/callLogRegisterPdf';
 import { evaluateCallLogSla, formatCallResponseDuration } from '../utils/cmmsRules';
 import { downloadCsv } from '../utils/csvExport';
+import { formatIstDate, formatIstDateTime, formatIstTime, getIstDateKey } from '../utils/istDate';
 
 export const CallPriorityBadge: React.FC<{ priority: CallPriority }> = ({ priority }) => {
   if (priority === 'Critical') {
@@ -249,8 +250,8 @@ export const CallLogPage: React.FC = () => {
       if (priorityFilter !== 'ALL' && cl.priority !== priorityFilter) return false;
       if (deptFilter !== 'ALL' && cl.callerDepartment !== deptFilter) return false;
       if (channelFilter !== 'ALL' && cl.channel !== channelFilter) return false;
-      if (fromDate && cl.receivedAt.slice(0, 10) < fromDate) return false;
-      if (toDate && cl.receivedAt.slice(0, 10) > toDate) return false;
+      if (fromDate && getIstDateKey(cl.receivedAt) < fromDate) return false;
+      if (toDate && getIstDateKey(cl.receivedAt) > toDate) return false;
       if (q) {
         const hay = `${cl.id} ${cl.callerName} ${cl.callerDepartment} ${cl.assetName || ''} ${cl.assetSerial || ''} ${cl.assetFreeText || ''} ${cl.complaintDescription}`.toLowerCase();
         if (!hay.includes(q)) return false;
@@ -276,10 +277,10 @@ export const CallLogPage: React.FC = () => {
 
   const handleExportCsv = () => {
     downloadCsv(
-      `sunmedx-call-log-register-${new Date().toISOString().slice(0, 10)}.csv`,
+      `sunmedx-call-log-register-${getIstDateKey()}.csv`,
       [
         'CL ID',
-        'Date & Time',
+        'Date & Time (IST)',
         'Caller',
         'Department',
         'Phone',
@@ -292,11 +293,11 @@ export const CallLogPage: React.FC = () => {
         'Action Taken',
         'WO Reference',
         'Response Time (min)',
-        'Closure Date',
+        'Closure Date (IST)',
       ],
       filtered.map((cl) => [
         cl.id,
-        cl.receivedAt,
+        formatIstDateTime(cl.receivedAt, true),
         cl.callerName,
         cl.callerDepartment,
         cl.callerPhone || '',
@@ -309,7 +310,7 @@ export const CallLogPage: React.FC = () => {
         cl.resolutionNote || (cl.acknowledgedBy ? `Ack by ${cl.acknowledgedBy}` : 'Pending'),
         cl.linkedWorkOrderId ? cl.linkedWorkOrderId.toUpperCase() : '',
         cl.responseTimeMinutes ?? '',
-        cl.closedAt ? cl.closedAt.slice(0, 10) : '',
+        cl.closedAt ? formatIstDate(cl.closedAt) : '',
       ])
     );
   };
@@ -434,7 +435,7 @@ export const CallLogPage: React.FC = () => {
           <p className="mt-1.5 font-mono text-2xl font-bold text-[#1A1759] tabular-nums dark:text-white">
             {summary.callsToday}
           </p>
-          <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">Logged since midnight UTC</p>
+          <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">Logged since midnight IST</p>
         </div>
 
         <div className="col-span-2 rounded-xl border border-slate-200 bg-white p-4 sm:col-span-1 dark:border-[#24284A] dark:bg-[#141836]">
@@ -597,12 +598,9 @@ export const CallLogPage: React.FC = () => {
                     </td>
 
                     <td className="px-4 py-3 font-mono text-[11px] text-slate-600 whitespace-nowrap dark:text-slate-300">
-                      <div>{new Date(cl.receivedAt).toLocaleDateString()}</div>
+                      <div>{formatIstDate(cl.receivedAt)}</div>
                       <div className="text-[10px] text-slate-400">
-                        {new Date(cl.receivedAt).toLocaleTimeString([], {
-                          hour: '2-digit',
-                          minute: '2-digit',
-                        })}
+                        {formatIstTime(cl.receivedAt, true)}
                       </div>
                     </td>
 

@@ -15,12 +15,20 @@ import {
   calculateMtbfAndMttr,
   calculateVendorScore,
   canCloseWorkOrder,
+  computeNabhReadinessReport,
   derivePriorityFromCriticality,
   evaluateCalibrationStatus,
   evaluateContractStatus,
   evaluatePmTrigger,
   mapCallPriorityToWoPriority,
 } from '../utils/cmmsRules.ts';
+import {
+  formatIstDate,
+  getIstDateKey,
+  isTodayIst,
+  istDateRangeToIsoBounds,
+} from '../utils/istDate.ts';
+import { seedOrResetHospitalDemoDataAsync } from '../db/seedData.ts';
 import { getChecklistStepsForTemplate, isStepOutOfTolerance } from '../utils/pmChecklists.ts';
 import { hashPasswordPortable, randomId } from './crypto.ts';
 import {
@@ -49,10 +57,63 @@ import {
   createNotificationAsync,
   runBackgroundChecksAsync,
 } from './services.ts';
-import type { ApiContextVars } from './types.ts';
+import type { ApiContextVars, DbClient } from './types.ts';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
+
+const STAFF_QUALIFICATION_MAP: Record<UserRole, string> = {
+  SUPER_ADMIN: 'Certified Clinical Engineering Systems Lead',
+  BME_HEAD: 'M.Tech Biomedical Eng. · Clinical Safety & NABH Assessor',
+  BME_TECHNICIAN: 'B.E. Biomedical · OEM Ventilator & Defib Certified',
+  CALIBRATION_LAB: 'NABL Accredited Calibration Metrologist',
+  VENDOR: 'OEM Factory-Trained Field Service Engineer',
+  HOSPITAL_ADMIN: 'MHA Healthcare Operations & Quality Governance',
+};
+
+async function computeNabhReportFromDbAsync(db: DbClient) {
+  const [assetRows, pmRows, calRows, callRows, woRows, capaRows, userRows] = await Promise.all([
+    db.all<Record<string, unknown>>(
+      `SELECT a.*, d.name as department_name FROM assets a LEFT JOIN departments d ON d.id = a.department_id`
+    ),
+    db.all<Record<string, unknown>>(
+      `SELECT pm.*, a.name as asset_name, d.name as department_name
+       FROM preventive_maintenance_schedules pm
+       JOIN assets a ON a.id = pm.asset_id
+       LEFT JOIN departments d ON d.id = a.department_id`
+    ),
+    db.all<Record<string, unknown>>(
+      `SELECT c.*, a.name as asset_name, a.serial_number as asset_serial, a.status as asset_status, d.name as department_name
+       FROM calibrations c JOIN assets a ON a.id = c.asset_id LEFT JOIN departments d ON d.id = a.department_id`
+    ),
+    db.all<Record<string, unknown>>(`${CALL_LOG_SELECT_BASE}`).catch(() => []),
+    db.all<Record<string, unknown>>(
+      `SELECT wo.*, a.name as asset_name, a.serial_number as asset_serial, d.name as department_name
+       FROM work_orders wo JOIN assets a ON a.id = wo.asset_id LEFT JOIN departments d ON d.id = a.department_id`
+    ),
+    db.all<Record<string, unknown>>(`SELECT * FROM capa_records`),
+    db.all<{ id: string; name: string; role: UserRole }>(
+      `SELECT id, name, role FROM users WHERE active = 1 ORDER BY name`
+    ),
+  ]);
+
+  return computeNabhReadinessReport({
+    assets: assetRows.map(mapAssetRow),
+    pmSchedules: pmRows.map(mapPmRow),
+    calibrations: calRows.map(mapCalibrationRow),
+    callLogs: callRows.map(mapCallLogRow),
+    workOrders: woRows.map(mapWorkOrderRow),
+    capaRecords: capaRows.map(mapCapaRow),
+    staffMembers: userRows
+      .filter((u) => ['BME_HEAD', 'BME_TECHNICIAN', 'CALIBRATION_LAB', 'VENDOR', 'SUPER_ADMIN'].includes(u.role))
+      .map((u) => ({
+        id: u.id,
+        name: u.name,
+        role: u.role,
+        qualification: STAFF_QUALIFICATION_MAP[u.role] || 'Biomedical Engineering Specialist',
+      })),
+  });
+}
 
 export function registerCmmsRoutes(api: Hono<{ Variables: ApiContextVars }>) {
   // Reference Data
@@ -1463,7 +1524,7 @@ export function registerCmmsRoutes(api: Hono<{ Variables: ApiContextVars }>) {
       make: row.make,
       model: row.model,
       hospital: 'SunMedX Flagship Medical Center',
-      accreditationTrace: 'ISO/IEC 17025 · NABL Traceable Certificate',
+      accreditationTrace: 'NABL Traceable Calibration Certificate',
     });
   });
 
@@ -1573,7 +1634,7 @@ export function registerCmmsRoutes(api: Hono<{ Variables: ApiContextVars }>) {
       if (!b.notes?.trim()) return c.json({ error: 'Visit notes are required.' }, 400);
       const logs = JSON.parse(row.visit_log || '[]') as Array<{ date: string; engineer: string; notes: string }>;
       logs.unshift({
-        date: new Date().toISOString().slice(0, 10),
+        date: getIstDateKey(),
         engineer: b.engineer?.trim() || 'Vendor Service Engineer',
         notes: b.notes.trim(),
       });
@@ -1630,14 +1691,18 @@ export function registerCmmsRoutes(api: Hono<{ Variables: ApiContextVars }>) {
     return c.json({ vendor, workOrders: wos.map(mapWorkOrderRow), assets });
   });
 
-  // Compliance (Module 6)
+  // Accreditation Readiness (Module 6 — NABH 6th Edition)
   api.get('/compliance/score', requireAuthMiddleware, async (c) => {
-    const rows = await c
-      .get('db')
-      .all<Record<string, unknown>>(`SELECT * FROM compliance_records ORDER BY standard, clause_id`);
+    const db = c.get('db');
+    const [rows, nabhReport] = await Promise.all([
+      db.all<Record<string, unknown>>(
+        `SELECT * FROM compliance_records WHERE standard = 'NABH' ORDER BY id`
+      ),
+      computeNabhReportFromDbAsync(db),
+    ]);
     const records = rows.map(mapComplianceRow);
     const summary = calculateComplianceReadiness(records);
-    return c.json({ summary, records });
+    return c.json({ summary, records, nabhReport });
   });
 
   api.put(
@@ -1666,9 +1731,10 @@ export function registerCmmsRoutes(api: Hono<{ Variables: ApiContextVars }>) {
 
   api.get('/compliance/binder', requireAuthMiddleware, async (c) => {
     const db = c.get('db');
-    const requestedStandard = (c.req.query('standard') || 'NABH').toUpperCase();
+    const requestedStandard = 'NABH';
     const [
       complianceRawRows,
+      assetRawRows,
       closedWoRows,
       correctiveWoRows,
       pmRawRows,
@@ -1676,8 +1742,12 @@ export function registerCmmsRoutes(api: Hono<{ Variables: ApiContextVars }>) {
       capaRecords,
       userRows,
       allWos,
+      allCallsRaw,
     ] = await Promise.all([
-      db.all<Record<string, unknown>>(`SELECT * FROM compliance_records ORDER BY standard, clause_id`),
+      db.all<Record<string, unknown>>(`SELECT * FROM compliance_records WHERE standard = 'NABH' ORDER BY id`),
+      db.all<Record<string, unknown>>(
+        `SELECT a.*, d.name as department_name FROM assets a LEFT JOIN departments d ON d.id = a.department_id ORDER BY a.id`
+      ),
       db.all<Record<string, unknown>>(
         `SELECT wo.*, a.name as asset_name, a.serial_number as asset_serial, d.name as department_name
          FROM work_orders wo JOIN assets a ON a.id = wo.asset_id LEFT JOIN departments d ON d.id = a.department_id
@@ -1712,35 +1782,34 @@ export function registerCmmsRoutes(api: Hono<{ Variables: ApiContextVars }>) {
       db.all<{
         id: string;
         name: string;
-        email: string;
         role: UserRole;
         departmentId: string | null;
-      }>(`SELECT id, name, email, role, department_id as departmentId FROM users WHERE active = 1 ORDER BY name`),
+      }>(
+        `SELECT id, name, role, department_id as departmentId
+         FROM users WHERE active = 1 AND is_demo = 0 ORDER BY name`
+      ),
       db.all<{ assigned_to: string; status: string; labor_hours: number }>(
         `SELECT assigned_to, status, labor_hours FROM work_orders`
       ),
+      db.all<Record<string, unknown>>(`${CALL_LOG_SELECT_BASE} ORDER BY cl.received_at DESC`).catch(() => []),
     ]);
 
     const allRecords = complianceRawRows.map(mapComplianceRow);
     const summary = calculateComplianceReadiness(allRecords);
-    const records =
-      requestedStandard && requestedStandard !== 'ALL'
-        ? allRecords.filter((r) => r.standard === requestedStandard)
-        : allRecords;
+    const assets = assetRawRows.map(mapAssetRow);
     const closedWorkOrders = closedWoRows.map(mapWorkOrderRow);
     const correctiveWorkOrders = correctiveWoRows.map(mapWorkOrderRow);
     const pmEvidence = pmRawRows.map(mapPmRow);
     const calibrations = calRawRows.map(mapCalibrationRow);
+    const mappedCapas = capaRecords.map((cr) => ({
+      ...mapCapaRow(cr),
+      assetName: String(cr.asset_name),
+      assetSerial: String(cr.asset_serial),
+      woStatus: String(cr.wo_status),
+    }));
+    const mappedCalls = allCallsRaw.map(mapCallLogRow);
 
-    const qualificationMap: Record<UserRole, string> = {
-      SUPER_ADMIN: 'Certified Clinical Engineering Systems Lead (CCESL)',
-      BME_HEAD: 'M.Tech Biomedical Eng. · NABH/JCI Lead Assessor',
-      BME_TECHNICIAN: 'B.E. Biomedical · OEM Ventilator & Defib Certified',
-      CALIBRATION_LAB: 'ISO/IEC 17025 NABL Accredited Metrologist',
-      VENDOR: 'OEM Factory-Trained Field Service Engineer',
-      HOSPITAL_ADMIN: 'MHA Healthcare Operations & Quality Governance',
-    };
-
+    const validUntilIst = getIstDateKey(Date.now() + 365 * 86_400_000);
     const technicians = userRows
       .filter((u) => ['BME_HEAD', 'BME_TECHNICIAN', 'CALIBRATION_LAB', 'VENDOR', 'SUPER_ADMIN'].includes(u.role))
       .map((u) => {
@@ -1753,77 +1822,84 @@ export function registerCmmsRoutes(api: Hono<{ Variables: ApiContextVars }>) {
         return {
           id: u.id,
           name: u.name,
-          email: u.email,
           role: u.role,
-          qualification: qualificationMap[u.role] || 'Biomedical Engineering Specialist',
+          qualification: STAFF_QUALIFICATION_MAP[u.role] || 'Biomedical Engineering Specialist',
           totalWorkOrders: assignedWos.length,
           closedWorkOrders: closedCount,
-          validUntil: '2027-12-31',
+          validUntil: validUntilIst,
         };
       });
+
+    const nabhReport = computeNabhReadinessReport({
+      assets,
+      pmSchedules: pmEvidence,
+      calibrations,
+      callLogs: mappedCalls,
+      workOrders: correctiveWorkOrders.concat(
+        closedWorkOrders.filter((cw) => !correctiveWorkOrders.some((w) => w.id === cw.id))
+      ),
+      capaRecords: mappedCapas,
+      staffMembers: technicians.map((t) => ({
+        id: t.id,
+        name: t.name,
+        role: t.role,
+        qualification: t.qualification,
+      })),
+    });
+
+    const ackedCalls = mappedCalls.filter((cl) => cl.responseTimeMinutes != null);
+    const avgResponseMinutes =
+      ackedCalls.length > 0
+        ? Math.round(
+            ackedCalls.reduce((sum, cl) => sum + (cl.responseTimeMinutes ?? 0), 0) / ackedCalls.length
+          )
+        : null;
+    const cutoff90d = Date.now() - 90 * 24 * 60 * 60 * 1000;
+    const deviceMap = new Map<
+      string,
+      { assetId: string; assetName: string; assetSerial: string; calls90d: number }
+    >();
+    for (const cl of mappedCalls) {
+      if (!cl.assetId || new Date(cl.receivedAt).getTime() < cutoff90d) continue;
+      const existing = deviceMap.get(cl.assetId) ?? {
+        assetId: cl.assetId,
+        assetName: cl.assetName || cl.assetId,
+        assetSerial: cl.assetSerial || '—',
+        calls90d: 0,
+      };
+      existing.calls90d += 1;
+      deviceMap.set(cl.assetId, existing);
+    }
+    const repeatFailureDevices = Array.from(deviceMap.values())
+      .filter((d) => d.calls90d >= 3)
+      .sort((a, b) => b.calls90d - a.calls90d);
 
     return c.json({
       generatedAt: new Date().toISOString(),
       hospital: 'SunMedX Flagship Medical Center (SMX-MUM-01)',
       standard: requestedStandard,
       summary,
-      records,
+      nabhReport,
+      records: allRecords,
       allRecords,
+      assets,
       pmEvidence,
       closedWorkOrders,
       correctiveWorkOrders,
       calibrations,
-      capaRecords: capaRecords.map((cr) => ({
-        ...mapCapaRow(cr),
-        assetName: String(cr.asset_name),
-        assetSerial: String(cr.asset_serial),
-        woStatus: String(cr.wo_status),
-      })),
+      capaRecords: mappedCapas,
       technicians,
-      callLogSummary: await (async () => {
-        const allCallsRaw = await db
-          .all<Record<string, unknown>>(`${CALL_LOG_SELECT_BASE} ORDER BY cl.received_at DESC`)
-          .catch(() => []);
-        const mappedCalls = allCallsRaw.map(mapCallLogRow);
-        const ackedCalls = mappedCalls.filter((cl) => cl.responseTimeMinutes != null);
-        const avgResponseMinutes =
-          ackedCalls.length > 0
-            ? Math.round(
-                ackedCalls.reduce((sum, cl) => sum + (cl.responseTimeMinutes ?? 0), 0) /
-                  ackedCalls.length
-              )
-            : null;
-        const cutoff90d = Date.now() - 90 * 24 * 60 * 60 * 1000;
-        const deviceMap = new Map<
-          string,
-          { assetId: string; assetName: string; assetSerial: string; calls90d: number }
-        >();
-        for (const cl of mappedCalls) {
-          if (!cl.assetId || new Date(cl.receivedAt).getTime() < cutoff90d) continue;
-          const existing = deviceMap.get(cl.assetId) ?? {
-            assetId: cl.assetId,
-            assetName: cl.assetName || cl.assetId,
-            assetSerial: cl.assetSerial || '—',
-            calls90d: 0,
-          };
-          existing.calls90d += 1;
-          deviceMap.set(cl.assetId, existing);
-        }
-        const repeatFailureDevices = Array.from(deviceMap.values())
-          .filter((d) => d.calls90d >= 3)
-          .sort((a, b) => b.calls90d - a.calls90d);
-        return {
-          totalCalls: mappedCalls.length,
-          openCalls: mappedCalls.filter((cl) => cl.status === 'New' || cl.status === 'Acknowledged').length,
-          unacknowledgedCount: mappedCalls.filter((cl) => cl.status === 'New').length,
-          avgResponseMinutes,
-          convertedToWoCount: mappedCalls.filter((cl) => cl.status === 'Converted to WO').length,
-          resolvedAtCallCount: mappedCalls.filter((cl) => cl.status === 'Resolved at Call').length,
-          closedCount: mappedCalls.filter((cl) => cl.status === 'Closed').length,
-          repeatFailureDevices,
-          recentCalls: mappedCalls.slice(0, 20),
-        };
-      })(),
+      callLogSummary: {
+        totalCalls: mappedCalls.length,
+        openCalls: mappedCalls.filter((cl) => cl.status === 'New' || cl.status === 'Acknowledged').length,
+        unacknowledgedCount: mappedCalls.filter((cl) => cl.status === 'New').length,
+        avgResponseMinutes,
+        convertedToWoCount: mappedCalls.filter((cl) => cl.status === 'Converted to WO').length,
+        resolvedAtCallCount: mappedCalls.filter((cl) => cl.status === 'Resolved at Call').length,
+        closedCount: mappedCalls.filter((cl) => cl.status === 'Closed').length,
+        repeatFailureDevices,
+        recentCalls: mappedCalls.slice(0, 20),
+      },
     });
   });
 
@@ -1893,7 +1969,9 @@ export function registerCmmsRoutes(api: Hono<{ Variables: ApiContextVars }>) {
       contractRawRows,
       recentActivity,
       vendorSummary,
-      capaCountRow,
+      capaRows,
+      allCallRows,
+      staffUserRows,
     ] = await Promise.all([
       db.get<{ id: string; name: string; code: string; city: string }>(
         `SELECT id, name, code, city FROM hospitals LIMIT 1`
@@ -1916,13 +1994,13 @@ export function registerCmmsRoutes(api: Hono<{ Variables: ApiContextVars }>) {
          ORDER BY pm.next_due_at ASC`
       ),
       db.all<Record<string, unknown>>(
-        `SELECT c.*, a.name as asset_name, a.serial_number as asset_serial, d.name as department_name
+        `SELECT c.*, a.name as asset_name, a.serial_number as asset_serial, a.status as asset_status, d.name as department_name
          FROM calibrations c
          JOIN assets a ON a.id = c.asset_id
          LEFT JOIN departments d ON d.id = a.department_id
          ORDER BY c.next_due_at ASC`
       ),
-      db.all<Record<string, unknown>>(`SELECT * FROM compliance_records`),
+      db.all<Record<string, unknown>>(`SELECT * FROM compliance_records WHERE standard = 'NABH'`),
       db.all<Record<string, unknown>>(`SELECT * FROM contracts`),
       db.all(
         `SELECT act.id, act.work_order_id as workOrderId, act.action, act.from_status as fromStatus,
@@ -1940,8 +2018,10 @@ export function registerCmmsRoutes(api: Hono<{ Variables: ApiContextVars }>) {
                 sla_compliance_rate as slaComplianceRate
          FROM vendors ORDER BY performance_score DESC`
       ),
-      db.get<{ total: number; verified: number | null }>(
-        `SELECT COUNT(*) as total, SUM(CASE WHEN action_status = 'VERIFIED' THEN 1 ELSE 0 END) as verified FROM capa_records`
+      db.all<Record<string, unknown>>(`SELECT * FROM capa_records`),
+      db.all<Record<string, unknown>>(`${CALL_LOG_SELECT_BASE}`).catch(() => []),
+      db.all<{ id: string; name: string; role: UserRole }>(
+        `SELECT id, name, role FROM users WHERE active = 1 AND is_demo = 0 ORDER BY name`
       ),
     ]);
 
@@ -1995,9 +2075,9 @@ export function registerCmmsRoutes(api: Hono<{ Variables: ApiContextVars }>) {
       avgResponseHours: Number((1.4 + t.breached * 0.8).toFixed(1)),
     }));
 
+    const mappedPms = pmScheduleRows.map(mapPmRow);
     const weekCutoffMs = nowMs + 7 * 24 * 60 * 60 * 1000;
-    const pmDueThisWeek = pmScheduleRows
-      .map(mapPmRow)
+    const pmDueThisWeek = mappedPms
       .filter((pm) => pm.status !== 'COMPLETED' && new Date(pm.nextDueAt).getTime() <= weekCutoffMs)
       .map((pm) => ({
         ...pm,
@@ -2015,6 +2095,25 @@ export function registerCmmsRoutes(api: Hono<{ Variables: ApiContextVars }>) {
 
     const complianceRecords = complianceRawRows.map(mapComplianceRow);
     const complianceSummary = calculateComplianceReadiness(complianceRecords);
+    const mappedCapas = capaRows.map(mapCapaRow);
+    const mappedCallLogs = allCallRows.map(mapCallLogRow);
+    const nabhReport = computeNabhReadinessReport({
+      assets,
+      pmSchedules: mappedPms,
+      calibrations: mappedCals,
+      callLogs: mappedCallLogs,
+      workOrders,
+      capaRecords: mappedCapas,
+      staffMembers: staffUserRows
+        .filter((u) => ['BME_HEAD', 'BME_TECHNICIAN', 'CALIBRATION_LAB', 'VENDOR', 'SUPER_ADMIN'].includes(u.role))
+        .map((u) => ({
+          id: u.id,
+          name: u.name,
+          role: u.role,
+          qualification: STAFF_QUALIFICATION_MAP[u.role] || 'Biomedical Engineering Specialist',
+        })),
+      nowMs,
+    });
 
     const departmentSummary = deptRows.map((dept) => {
       const deptAssets = assets.filter((a) => a.departmentId === dept.id);
@@ -2083,8 +2182,8 @@ export function registerCmmsRoutes(api: Hono<{ Variables: ApiContextVars }>) {
       closedWorkOrdersCount: workOrders.filter((w) => w.status === 'CLOSED').length,
       totalWorkOrdersCount: workOrders.length,
       capaStats: {
-        totalCapaCount: capaCountRow?.total ?? 0,
-        verifiedCapaCount: capaCountRow?.verified ?? 0,
+        totalCapaCount: mappedCapas.length,
+        verifiedCapaCount: mappedCapas.filter((cp) => cp.actionStatus === 'VERIFIED').length,
       },
       openByPriority,
       criticalityBreakdown,
@@ -2098,22 +2197,11 @@ export function registerCmmsRoutes(api: Hono<{ Variables: ApiContextVars }>) {
       technicians,
       complianceScore: complianceSummary.overallScore,
       complianceByStandard: complianceSummary.byStandard,
+      nabhReport,
       recentActivity,
       vendorSummary,
-      ...(await (async () => {
-        const counts = await db
-          .get<{ openCount: number | null; unackCount: number | null }>(
-            `SELECT
-               SUM(CASE WHEN status IN ('New', 'Acknowledged') THEN 1 ELSE 0 END) as openCount,
-               SUM(CASE WHEN status = 'New' THEN 1 ELSE 0 END) as unackCount
-             FROM call_logs`
-          )
-          .catch(() => null);
-        return {
-          openCallsCount: Number(counts?.openCount ?? 0),
-          unacknowledgedCallsCount: Number(counts?.unackCount ?? 0),
-        };
-      })()),
+      openCallsCount: mappedCallLogs.filter((cl) => cl.status === 'New' || cl.status === 'Acknowledged').length,
+      unacknowledgedCallsCount: mappedCallLogs.filter((cl) => cl.status === 'New').length,
     });
   });
 
@@ -2203,6 +2291,17 @@ export function registerCmmsRoutes(api: Hono<{ Variables: ApiContextVars }>) {
   api.get('/users/directory', requireAuthMiddleware, async (c) => {
     const db = c.get('db');
     const user = c.get('user');
+    if (user?.isDemo) {
+      return c.json([
+        {
+          id: user.id,
+          email: user.email,
+          name: user.name,
+          role: user.role,
+          departmentId: user.departmentId ?? null,
+        },
+      ]);
+    }
     const tenantOnly = user?.role !== 'SUPER_ADMIN' || c.req.query('tenantOnly') === '1';
     const rows = tenantOnly
       ? await db.all<{ id: string; email: string; name: string; role: UserRole; departmentId: string | null }>(
@@ -2223,6 +2322,9 @@ export function registerCmmsRoutes(api: Hono<{ Variables: ApiContextVars }>) {
   api.get('/users', requireAuthMiddleware, requireRoleMiddleware('SUPER_ADMIN', 'BME_HEAD'), async (c) => {
     const db = c.get('db');
     const user = c.get('user');
+    if (user?.isDemo) {
+      return c.json({ error: 'User Access directory is disabled in demo preview mode.' }, 403);
+    }
     const tenantOnly = user?.role !== 'SUPER_ADMIN' || c.req.query('tenantOnly') === '1';
     const rows = tenantOnly
       ? await db.all<Record<string, unknown>>(
@@ -2240,6 +2342,10 @@ export function registerCmmsRoutes(api: Hono<{ Variables: ApiContextVars }>) {
   });
 
   api.post('/users', requireAuthMiddleware, requireRoleMiddleware('SUPER_ADMIN'), async (c) => {
+    const user = c.get('user');
+    if (user?.isDemo) {
+      return c.json({ error: 'User creation is disabled in demo preview mode.' }, 403);
+    }
     const db = c.get('db');
     const b = (await c.req.json().catch(() => ({}))) as {
       email?: string;
@@ -2273,6 +2379,14 @@ export function registerCmmsRoutes(api: Hono<{ Variables: ApiContextVars }>) {
       },
       201
     );
+  });
+
+  api.all('/users/:id', requireAuthMiddleware, async (c) => {
+    const user = c.get('user');
+    if (user?.isDemo || user?.role !== 'SUPER_ADMIN') {
+      return c.json({ error: 'User account modifications are restricted to Super Administrators.' }, 403);
+    }
+    return c.json({ error: 'User operation not supported on this endpoint.' }, 405);
   });
 
   api.post(
@@ -2321,13 +2435,14 @@ export function registerCmmsRoutes(api: Hono<{ Variables: ApiContextVars }>) {
         query += ` AND cl.channel = ?`;
         params.push(channel);
       }
-      if (from && from.trim()) {
+      const istBounds = istDateRangeToIsoBounds(from, to);
+      if (istBounds.fromIso || (from && from.trim().length > 10)) {
         query += ` AND cl.received_at >= ?`;
-        params.push(from.trim().length <= 10 ? `${from.trim()}T00:00:00.000Z` : from.trim());
+        params.push(istBounds.fromIso || from!.trim());
       }
-      if (to && to.trim()) {
+      if (istBounds.toIso || (to && to.trim().length > 10)) {
         query += ` AND cl.received_at <= ?`;
-        params.push(to.trim().length <= 10 ? `${to.trim()}T23:59:59.999Z` : to.trim());
+        params.push(istBounds.toIso || to!.trim());
       }
       if (search && search.trim()) {
         const term = `%${search.trim().toLowerCase()}%`;
@@ -2353,7 +2468,6 @@ export function registerCmmsRoutes(api: Hono<{ Variables: ApiContextVars }>) {
       const items = filteredRows.map(mapCallLogRow);
       const allCalls = allRows.map(mapCallLogRow);
 
-      const todayPrefix = new Date().toISOString().slice(0, 10);
       const acked = allCalls.filter((cl) => cl.responseTimeMinutes != null);
       const avgResponseMinutes =
         acked.length > 0
@@ -2368,7 +2482,7 @@ export function registerCmmsRoutes(api: Hono<{ Variables: ApiContextVars }>) {
           openCalls: allCalls.filter((cl) => cl.status === 'New' || cl.status === 'Acknowledged').length,
           unacknowledgedCount: allCalls.filter((cl) => cl.status === 'New').length,
           avgResponseMinutes,
-          callsToday: allCalls.filter((cl) => cl.receivedAt.slice(0, 10) === todayPrefix).length,
+          callsToday: allCalls.filter((cl) => isTodayIst(cl.receivedAt)).length,
           convertedToWoPct: allCalls.length > 0 ? Math.round((convertedCount / allCalls.length) * 100) : 0,
         },
       });
@@ -2560,9 +2674,9 @@ export function registerCmmsRoutes(api: Hono<{ Variables: ApiContextVars }>) {
       let assetBlockReason: string | null = null;
       if (assetRow?.status === 'CLINICALLY_BLOCKED') {
         if (failedCalRow) {
-          assetBlockReason = `Calibration failed (${failedCalRow.protocol_id} on ${failedCalRow.performed_at.slice(0, 10)})`;
+          assetBlockReason = `Calibration failed (${failedCalRow.protocol_id} on ${formatIstDate(failedCalRow.performed_at)})`;
         } else if (overduePmRow) {
-          assetBlockReason = `Overdue PM (${overduePmRow.checklist_template_id} due ${overduePmRow.next_due_at.slice(0, 10)})`;
+          assetBlockReason = `Overdue PM (${overduePmRow.checklist_template_id} due ${formatIstDate(overduePmRow.next_due_at)})`;
         } else {
           assetBlockReason = 'Device is flagged Clinically Blocked out of clinical service.';
         }
@@ -2960,6 +3074,21 @@ export function registerCmmsRoutes(api: Hono<{ Variables: ApiContextVars }>) {
         },
         201
       );
+    }
+  );
+
+  api.post(
+    '/admin/reset-demo',
+    requireAuthMiddleware,
+    requireRoleMiddleware('SUPER_ADMIN'),
+    async (c) => {
+      const db = c.get('db');
+      const result = await seedOrResetHospitalDemoDataAsync(db, { reset: true });
+      return c.json({
+        ok: true,
+        resetAt: result.nowIso,
+        counts: result.counts,
+      });
     }
   );
 }

@@ -18,6 +18,7 @@ import {
 import { useAuth } from '../context/AuthContext';
 import type { Asset, Contract, Vendor, WorkOrder } from '../types/cmms';
 import { downloadCsv } from '../utils/csvExport';
+import { formatIstDate } from '../utils/istDate';
 
 interface ContractItem extends Contract {
   daysRemaining?: number;
@@ -181,7 +182,7 @@ export const ContractsAndVendorPage: React.FC<{
               <ul className="mt-3 space-y-2 text-xs">
                 {(contract.visitLog ?? []).map((v, idx) => (
                   <li key={idx} className="rounded-lg border border-slate-100 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-800/50">
-                    <span className="font-mono font-semibold text-slate-500">{v.date}</span> ·{' '}
+                    <span className="font-mono font-semibold text-slate-500">{formatIstDate(v.date, v.date)}</span> ·{' '}
                     <span className="font-semibold text-slate-800 dark:text-slate-200">{v.engineer}</span>
                     <p className="mt-1 text-slate-600 dark:text-slate-400">{v.notes}</p>
                   </li>
@@ -319,12 +320,12 @@ export const ContractsAndVendorPage: React.FC<{
           onClick={() =>
             downloadCsv(
               'sunmedx-contracts.csv',
-              ['ID', 'Vendor', 'Type', 'End Date', 'Days Remaining', 'Value', 'Status'],
+              ['ID', 'Vendor', 'Type', 'End Date (IST)', 'Days Remaining', 'Value', 'Status'],
               contracts.map((c) => [
                 c.id,
                 c.vendorName || c.vendorId,
                 c.contractType,
-                c.endDate.slice(0, 10),
+                formatIstDate(c.endDate),
                 c.daysRemaining ?? '',
                 c.contractValue,
                 c.status,

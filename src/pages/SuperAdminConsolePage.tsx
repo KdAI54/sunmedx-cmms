@@ -34,6 +34,7 @@ import type {
   SubscriptionPlan,
   UserRole,
 } from '../types/cmms';
+import { formatIstDate, formatIstDateTime } from '../utils/istDate';
 import { LeadsInboxPage } from './LeadsInboxPage';
 
 export type SuperAdminSection = 'overview' | 'leads' | 'clients' | 'rbac' | 'plans' | 'gateways';
@@ -44,8 +45,8 @@ const ALL_CMMS_MODULES: Array<{ key: CmmsModuleKey; label: string; desc: string 
   { key: 'PM', label: 'Preventive Maintenance', desc: 'Calendar/run-hour PM checklists & sign-offs' },
   { key: 'CALIBRATION', label: 'Calibration & Metrology', desc: 'NABL certificates & clinical lockout triggers' },
   { key: 'CONTRACTS', label: 'AMC / CMC & Vendor Portal', desc: 'Vendor SLA scorecards & contract renewals' },
-  { key: 'COMPLIANCE', label: 'Accreditation Readiness', desc: 'NABH, JCI, TJC & CDSCO audit binder' },
-  { key: 'API_DOCS', label: 'REST API Explorer', desc: 'OpenAPI 3.0 & HL7 webhook endpoints' },
+  { key: 'COMPLIANCE', label: 'Accreditation Readiness', desc: 'NABH 6th Edition readiness & Evidence Pack' },
+  { key: 'API_DOCS', label: 'REST API Explorer', desc: 'OpenAPI 3.0 interactive endpoint explorer' },
 ];
 
 const CLIENT_ROLES: Array<{ role: UserRole; label: string }> = [
@@ -88,6 +89,7 @@ export const SuperAdminConsolePage: React.FC<{ section: SuperAdminSection }> = (
   const [accentColor, setAccentColor] = useState('#D9232E');
   const [customDomain, setCustomDomain] = useState('');
   const [savingBrand, setSavingBrand] = useState(false);
+  const [resettingDemo, setResettingDemo] = useState(false);
 
   // Tenant RBAC Policy State
   const [rbacRoles, setRbacRoles] = useState<UserRole[]>([]);
@@ -201,6 +203,28 @@ export const SuperAdminConsolePage: React.FC<{ section: SuperAdminSection }> = (
   const flashNotice = (msg: string) => {
     setNotice(msg);
     setTimeout(() => setNotice((curr) => (curr === msg ? null : curr)), 4500);
+  };
+
+  const handleResetDemoData = async () => {
+    setResettingDemo(true);
+    setError(null);
+    try {
+      const res = await apiFetch<{
+        resetAt: string;
+        counts?: { assets: number; callLogs: number; workOrders: number };
+      }>('/admin/reset-demo', { method: 'POST', body: {} });
+      window.dispatchEvent(new Event('sunmedx:call-logs-updated'));
+      await loadOverview(true);
+      flashNotice(
+        `Demo dataset regenerated relative to ${formatIstDateTime(res.resetAt, true)} (${
+          res.counts?.assets ?? 20
+        } assets, ${res.counts?.callLogs ?? 12} calls, ${res.counts?.workOrders ?? 10} work orders).`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to reset demo data.');
+    } finally {
+      setResettingDemo(false);
+    }
   };
 
   const handleLogoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -521,7 +545,16 @@ export const SuperAdminConsolePage: React.FC<{ section: SuperAdminSection }> = (
                 Manage purchase leads, white-label client tenants, RBAC policies, plans, and Razorpay/Stripe billing
               </p>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={resettingDemo}
+                onClick={() => void handleResetDemoData()}
+                className="inline-flex items-center gap-1.5 rounded-md border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-semibold text-[#D9232E] hover:bg-rose-100 disabled:opacity-60 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-300"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${resettingDemo ? 'animate-spin' : ''}`} />
+                <span>{resettingDemo ? 'Resetting Demo...' : 'Reset demo data'}</span>
+              </button>
               <button
                 type="button"
                 onClick={() => void loadOverview(true)}
@@ -1539,7 +1572,7 @@ export const SuperAdminConsolePage: React.FC<{ section: SuperAdminSection }> = (
                           <td className="px-4 py-3 text-right">
                             {inv.status === 'PAID' ? (
                               <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
-                                {inv.paidAt ? new Date(inv.paidAt).toLocaleDateString() : 'Settled'}
+                                {inv.paidAt ? formatIstDate(inv.paidAt) : 'Settled'}
                               </span>
                             ) : (
                               <div className="inline-flex items-center gap-2">

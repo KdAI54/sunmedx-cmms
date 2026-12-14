@@ -1,4 +1,5 @@
 import type { PmChecklistStep, PmStepResponse } from './pmChecklists';
+import { formatIstDate, formatIstDateTime } from './istDate';
 
 export interface PmCertificatePdfPayload {
   executionId: string;
@@ -25,7 +26,9 @@ export async function buildPmCertificatePdf(payload: PmCertificatePdfPayload, tr
   const pageHeight = doc.internal.pageSize.getHeight();
   const margin = 40;
   const contentWidth = pageWidth - margin * 2;
-  const dateStr = (payload.performedAt || new Date().toISOString()).slice(0, 10);
+  const dateStr = formatIstDate(payload.performedAt || new Date().toISOString());
+  const performedIst = formatIstDateTime(payload.performedAt || new Date().toISOString(), true);
+  const nextDueIst = `${formatIstDate(payload.nextDueAt)} IST`;
 
   // Header Banner
   doc.setFillColor(15, 23, 42);
@@ -46,7 +49,7 @@ export async function buildPmCertificatePdf(payload: PmCertificatePdfPayload, tr
   doc.setFontSize(9.5);
   doc.setTextColor(203, 213, 225);
   doc.text(
-    `Checklist ${payload.checklistCode} · Clause ${payload.standardClause} · Serial ${payload.assetSerial || 'N/A'} · Dept ${payload.departmentName || 'Clinical'}`,
+    `Checklist ${payload.checklistCode} · NABH 6th Edition · Serial ${payload.assetSerial || 'N/A'} · Dept ${payload.departmentName || 'Clinical'}`,
     margin,
     84
   );
@@ -73,7 +76,7 @@ export async function buildPmCertificatePdf(payload: PmCertificatePdfPayload, tr
   doc.setFontSize(9);
   doc.setTextColor(51, 65, 85);
   doc.text(
-    `Execution ID: ${payload.executionId.toUpperCase()}   |   Performed: ${payload.performedAt.slice(0, 19).replace('T', ' ')} UTC   |   Next PM Due: ${payload.nextDueAt.slice(0, 10)}`,
+    `Execution ID: ${payload.executionId.toUpperCase()}   |   Performed: ${performedIst}   |   Next PM Due: ${nextDueIst}`,
     margin + 12,
     y + 42
   );
@@ -157,7 +160,7 @@ export async function buildPmCertificatePdf(payload: PmCertificatePdfPayload, tr
   doc.setFontSize(9.5);
   doc.setTextColor(15, 23, 42);
   doc.text(`Signed By: ${payload.performedBy}`, margin + 12, y + 38);
-  doc.text(`Timestamp: ${payload.performedAt.slice(0, 19).replace('T', ' ')} UTC`, margin + 12, y + 54);
+  doc.text(`Timestamp: ${performedIst}`, margin + 12, y + 54);
 
   if (payload.signatureDataUrl && payload.signatureDataUrl.startsWith('data:image/png')) {
     try {

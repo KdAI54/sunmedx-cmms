@@ -24,6 +24,7 @@ import {
   type CalibrationRowStatus,
 } from '../utils/cmmsRules';
 import { downloadCsv } from '../utils/csvExport';
+import { addDaysToIstDateKey, formatIstDate } from '../utils/istDate';
 
 const STATUS_PILL: Record<
   CalibrationRowStatus,
@@ -76,7 +77,7 @@ export const CalibrationPage: React.FC<{
   const [unit, setUnit] = useState(CALIBRATION_PROTOCOLS[0].unit);
   const [refStd, setRefStd] = useState(CALIBRATION_PROTOCOLS[0].referenceStandard);
   const [nextDueDate, setNextDueDate] = useState(() =>
-    new Date(Date.now() + CALIBRATION_PROTOCOLS[0].intervalDays * 86400_000).toISOString().slice(0, 10)
+    addDaysToIstDateKey(CALIBRATION_PROTOCOLS[0].intervalDays)
   );
   const [isExternalLab, setIsExternalLab] = useState(false);
   const [externalLabName, setExternalLabName] = useState('');
@@ -147,7 +148,7 @@ export const CalibrationPage: React.FC<{
       const midpoint = ((preset.toleranceMin + preset.toleranceMax) / 2).toFixed(1);
       setPreReading(midpoint);
       setPostReading(midpoint);
-      setNextDueDate(new Date(Date.now() + preset.intervalDays * 86400_000).toISOString().slice(0, 10));
+      setNextDueDate(addDaysToIstDateKey(preset.intervalDays));
     }
   };
 
@@ -264,7 +265,7 @@ export const CalibrationPage: React.FC<{
           <div className="flex items-start justify-between border-b border-slate-200 pb-4">
             <div>
               <p className="font-display text-lg font-bold text-[#1D9E75]">SunMedX Metrology & Calibration</p>
-              <p className="text-xs text-slate-500">ISO/IEC 17025 · NABL Traceable Calibration Certificate</p>
+              <p className="text-xs text-slate-500">NABL Traceable Calibration Certificate</p>
             </div>
             <span className="font-mono text-xs font-bold">{activeCal.id.toUpperCase()}</span>
           </div>
@@ -287,7 +288,7 @@ export const CalibrationPage: React.FC<{
             <div>
               <p className="text-slate-500">Performed By & Date</p>
               <p className="font-medium text-slate-900">
-                {activeCal.performedBy} · {activeCal.performedAt.slice(0, 10)}
+                {activeCal.performedBy} · {formatIstDate(activeCal.performedAt)} (IST)
               </p>
             </div>
             {activeCal.externalLabName && (
@@ -338,7 +339,7 @@ export const CalibrationPage: React.FC<{
           </table>
 
           <div className="mt-8 flex items-center justify-between border-t border-slate-200 pt-4 text-xs text-slate-500">
-            <span>Next Calibration Due: {activeCal.nextDueAt.slice(0, 10)}</span>
+            <span>Next Calibration Due: {formatIstDate(activeCal.nextDueAt)} (IST)</span>
             <span>Clinical Status: {activeCal.isClinicallyBlocked ? 'CLINICALLY BLOCKED' : 'RELEASED'}</span>
           </div>
         </div>
@@ -407,7 +408,7 @@ export const CalibrationPage: React.FC<{
             </div>
             <div>
               <p className="text-[11px] text-slate-500">Next Due</p>
-              <p className="mt-0.5 font-mono text-sm tabular-nums">{activeCal.nextDueAt.slice(0, 10)}</p>
+              <p className="mt-0.5 font-mono text-sm tabular-nums">{formatIstDate(activeCal.nextDueAt)}</p>
             </div>
           </div>
 
@@ -477,8 +478,8 @@ export const CalibrationPage: React.FC<{
                   'Last Reading',
                   'Unit',
                   'Result',
-                  'Last Cal Date',
-                  'Next Due',
+                  'Last Cal Date (IST)',
+                  'Next Due (IST)',
                   'Days Remaining',
                   'Status',
                 ],
@@ -491,8 +492,8 @@ export const CalibrationPage: React.FC<{
                     c.postReading,
                     c.unit,
                     c.result,
-                    c.performedAt.slice(0, 10),
-                    c.nextDueAt.slice(0, 10),
+                    formatIstDate(c.performedAt),
+                    formatIstDate(c.nextDueAt),
                     st.daysRemaining,
                     st.status,
                   ];
@@ -618,10 +619,10 @@ export const CalibrationPage: React.FC<{
                         </span>
                       </td>
                       <td className="px-4 py-3 font-mono text-xs text-slate-600 tabular-nums whitespace-nowrap dark:text-slate-300">
-                        {c.performedAt.slice(0, 10)}
+                        {formatIstDate(c.performedAt)}
                       </td>
                       <td className="px-4 py-3 font-mono text-xs text-slate-600 tabular-nums whitespace-nowrap dark:text-slate-300">
-                        {c.nextDueAt.slice(0, 10)}
+                        {formatIstDate(c.nextDueAt)}
                       </td>
                       <td
                         className={`px-4 py-3 text-right font-mono text-xs font-semibold tabular-nums whitespace-nowrap ${
@@ -674,7 +675,7 @@ export const CalibrationPage: React.FC<{
             <div className="flex items-start justify-between gap-3 border-b border-slate-200 pb-4 dark:border-slate-800">
               <div>
                 <p className="font-mono text-[11px] font-bold uppercase tracking-wider text-[#1D9E75]">
-                  NABL / ISO-17025 Metrology Entry
+                  NABL Traceable Metrology Entry
                 </p>
                 <h2
                   id="new-cal-modal-title"

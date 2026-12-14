@@ -1,5 +1,7 @@
 import crypto from 'node:crypto';
 import { db } from '../db/database.ts';
+import { createNodeSqliteClient } from '../db/nodeAdapters.ts';
+import { ensureDailyDemoResetAsync } from '../db/seedData.ts';
 import {
   evaluateCalibrationStatus,
   evaluateContractStatus,
@@ -32,6 +34,14 @@ export function runBackgroundChecks(): {
   contractAlerts: number;
 } {
   const nowMs = Date.now();
+  try {
+    db.prepare(`DELETE FROM users WHERE is_demo = 1 AND expires_at IS NOT NULL AND expires_at <= ?`).run(
+      new Date(nowMs).toISOString()
+    );
+    void ensureDailyDemoResetAsync(createNodeSqliteClient(), nowMs);
+  } catch {
+    // Non-fatal cleanup
+  }
   let escalatedWorkOrders = 0;
   let clinicallyBlockedAssets = 0;
   let contractAlerts = 0;

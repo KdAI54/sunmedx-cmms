@@ -33,6 +33,7 @@ import {
   formatCallResponseDuration,
   mapCallPriorityToWoPriority,
 } from '../utils/cmmsRules';
+import { formatIstDate, formatIstDateTime } from '../utils/istDate';
 import {
   CallPriorityBadge,
   CallResponseTimer,
@@ -336,7 +337,7 @@ export const CallLogDetailPage: React.FC<{ callLogId: string }> = ({ callLogId }
               </span>
             </div>
             <p className="mt-2 text-xs text-slate-500 dark:text-slate-400">
-              Received {new Date(callLog.receivedAt).toLocaleString()} · Logged by{' '}
+              Received {formatIstDateTime(callLog.receivedAt, true)} · Logged by{' '}
               <strong className="text-slate-700 dark:text-slate-200">{callLog.loggedBy}</strong>
             </p>
           </div>
@@ -560,7 +561,7 @@ export const CallLogDetailPage: React.FC<{ callLogId: string }> = ({ callLogId }
                   <div>
                     <dt className="text-slate-500">Closed At</dt>
                     <dd className="mt-0.5 font-mono font-semibold text-slate-900 dark:text-slate-100">
-                      {callLog.closedAt ? callLog.closedAt.slice(0, 16).replace('T', ' ') : 'Open'}
+                      {callLog.closedAt ? formatIstDateTime(callLog.closedAt, true) : 'Open'}
                     </dd>
                   </div>
                 </dl>
@@ -608,7 +609,7 @@ export const CallLogDetailPage: React.FC<{ callLogId: string }> = ({ callLogId }
                         {ev.toStatus ? ` → ${ev.toStatus}` : ''}
                       </span>
                       <span className="font-mono text-slate-400">
-                        {new Date(ev.createdAt).toLocaleString()}
+                        {formatIstDateTime(ev.createdAt, true)}
                       </span>
                     </div>
                     <p className="mt-1 text-xs text-slate-800 dark:text-slate-200">{ev.note}</p>
@@ -786,7 +787,7 @@ export const CallLogDetailPage: React.FC<{ callLogId: string }> = ({ callLogId }
                     </p>
                     <p className="mt-1 flex items-center gap-1.5 font-mono text-[10px] text-slate-400">
                       <Clock className="h-3 w-3" />
-                      <span>{rc.receivedAt.slice(0, 10)}</span>
+                      <span>{formatIstDate(rc.receivedAt)}</span>
                       <span>· {rc.callerName}</span>
                     </p>
                   </button>

@@ -18,6 +18,13 @@ import { useAuth } from '../context/AuthContext';
 import type { Asset, AssetCriticality, PreventiveMaintenanceSchedule } from '../types/cmms';
 import { downloadCsv } from '../utils/csvExport';
 import type { PmEvaluation } from '../utils/cmmsRules';
+import {
+  addDaysToIstDateKey,
+  formatIstDate,
+  getIstDateKey,
+  getIstMonthLabel,
+  getIstYearMonth,
+} from '../utils/istDate';
 import { getPmUrgency, type PmUrgencyLevel } from '../utils/pmChecklists';
 import { PmExecutionPage } from './PmExecutionPage';
 
@@ -94,10 +101,9 @@ export const PreventiveMaintenancePage: React.FC<{
   const [sortField, setSortField] = useState<SortField>('dueDate');
   const [sortAsc, setSortAsc] = useState(true);
 
-  const [calMonth, setCalMonth] = useState<{ year: number; month: number }>(() => {
-    const now = new Date();
-    return { year: now.getUTCFullYear(), month: now.getUTCMonth() };
-  });
+  const [calMonth, setCalMonth] = useState<{ year: number; month: number }>(() =>
+    getIstYearMonth()
+  );
 
   // New schedule form state
   const [newAssetId, setNewAssetId] = useState('');
@@ -105,7 +111,7 @@ export const PreventiveMaintenancePage: React.FC<{
   const [newOp, setNewOp] = useState<'AND' | 'OR'>('OR');
   const [newDays, setNewDays] = useState('90');
   const [newHours, setNewHours] = useState('1500');
-  const [newDue, setNewDue] = useState('2027-01-15');
+  const [newDue, setNewDue] = useState(() => addDaysToIstDateKey(30));
 
   const queryParams = useMemo(() => {
     const q = route.split('?')[1] || '';
@@ -195,7 +201,7 @@ export const PreventiveMaintenancePage: React.FC<{
 
     const byDate = new Map<string, EnrichedPm[]>();
     for (const pm of filtered) {
-      const key = pm.nextDueAt.slice(0, 10);
+      const key = getIstDateKey(pm.nextDueAt);
       const arr = byDate.get(key) ?? [];
       arr.push(pm);
       byDate.set(key, arr);
@@ -226,12 +232,8 @@ export const PreventiveMaintenancePage: React.FC<{
     return cells;
   }, [calMonth, filtered]);
 
-  const monthLabel = new Date(Date.UTC(calMonth.year, calMonth.month, 1)).toLocaleDateString('en-US', {
-    month: 'long',
-    year: 'numeric',
-    timeZone: 'UTC',
-  });
-  const todayKey = new Date().toISOString().slice(0, 10);
+  const monthLabel = getIstMonthLabel(calMonth.year, calMonth.month);
+  const todayKey = getIstDateKey();
 
   const handleCreateSchedule = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -416,13 +418,13 @@ export const PreventiveMaintenancePage: React.FC<{
             onClick={() =>
               downloadCsv(
                 'sunmedx-pm-schedules.csv',
-                ['ID', 'Asset', 'Checklist Code', 'Trigger', 'Next Due', 'Assignee', 'Status'],
+                ['ID', 'Asset', 'Checklist Code', 'Trigger', 'Next Due (IST)', 'Assignee', 'Status'],
                 sortedList.map((p) => [
                   p.id,
                   p.assetName || p.assetId,
                   p.checklistTemplateId,
                   p.triggerType,
-                  p.nextDueAt.slice(0, 10),
+                  formatIstDate(p.nextDueAt),
                   p.assignedTo,
                   p.status,
                 ])
@@ -548,7 +550,7 @@ export const PreventiveMaintenancePage: React.FC<{
                           <TriggerTypeBadge triggerType={pm.triggerType} />
                         </div>
                         <p className="mt-1 font-mono text-[11px] text-slate-500 dark:text-slate-400">
-                          {pm.checklistTemplateId} · {pm.assignedTo} · Due {pm.nextDueAt.slice(0, 10)}
+                          {pm.checklistTemplateId} · {pm.assignedTo} · Due {formatIstDate(pm.nextDueAt)}
                         </p>
                       </div>
                       <span className="shrink-0 rounded-full border border-rose-200 bg-rose-50 px-2.5 py-0.5 font-mono text-[11px] font-bold text-rose-700 dark:border-rose-800 dark:bg-rose-950/60 dark:text-rose-300">
@@ -587,8 +589,7 @@ export const PreventiveMaintenancePage: React.FC<{
                 <button
                   type="button"
                   onClick={() => {
-                    const now = new Date();
-                    setCalMonth({ year: now.getUTCFullYear(), month: now.getUTCMonth() });
+                    setCalMonth(getIstYearMonth());
                   }}
                   className="ml-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
                 >
@@ -745,7 +746,7 @@ export const PreventiveMaintenancePage: React.FC<{
                           {pm.assetName}
                         </div>
                         <div className="mt-0.5 font-mono text-xs text-slate-500">
-                          {pm.checklistTemplateId} · {pm.standardClause}
+                          {pm.checklistTemplateId} · NABH 6th Edition
                         </div>
                       </td>
                       <td className="px-3 py-3 text-xs font-medium text-slate-700 dark:text-slate-300">
@@ -761,7 +762,7 @@ export const PreventiveMaintenancePage: React.FC<{
                         <TriggerTypeBadge triggerType={pm.triggerType} />
                       </td>
                       <td className="px-3 py-3 font-mono text-xs tabular-nums whitespace-nowrap text-slate-700 dark:text-slate-300">
-                        {pm.nextDueAt.slice(0, 10)}
+                        {formatIstDate(pm.nextDueAt)}
                       </td>
                       <td className="px-3 py-3">
                         <span

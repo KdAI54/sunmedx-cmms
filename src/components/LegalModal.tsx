@@ -127,7 +127,7 @@ export const LegalModal: React.FC<LegalModalProps> = ({ activeDoc, onClose, onSw
                 </h3>
                 <p>
                   Audit logs, 5-Why CAPA records, and calibration certificates are retained in accordance with
-                  NABH, JCI, TJC, and CDSCO inspection windows. Hospital administrators may request export or
+                  NABH inspection windows. Hospital administrators may request export or
                   deletion of demo consultation records at any time through their assigned implementation lead.
                 </p>
               </section>

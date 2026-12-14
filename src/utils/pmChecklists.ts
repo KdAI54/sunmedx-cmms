@@ -1,3 +1,5 @@
+import { getIstDayStartMs } from './istDate.ts';
+
 export type PmStepType = 'instruction' | 'text' | 'number' | 'pass_fail' | 'photo';
 
 export interface PmChecklistStep {
@@ -362,7 +364,7 @@ const DEFAULT_STEPS: PmChecklistStep[] = [
   {
     id: 'std-3',
     order: 4,
-    title: 'Chassis Leakage Current (IEC 60601-1)',
+    title: 'Chassis Leakage Current (Electrical Safety)',
     instruction:
       'Measure chassis leakage current in normal and reverse mains polarity.',
     type: 'number',
@@ -510,18 +512,13 @@ export function evaluateChecklistProgress(
   };
 }
 
-function toUtcDayStartMs(isoOrDate: Date | string): number {
-  const d = typeof isoOrDate === 'string' ? new Date(isoOrDate) : isoOrDate;
-  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
-}
-
 export function getPmUrgency(
   nextDueAtIso: string,
   status: string,
   nowMs: number = Date.now()
 ): PmUrgencyInfo {
-  const dueDayMs = toUtcDayStartMs(nextDueAtIso);
-  const nowDayMs = toUtcDayStartMs(new Date(nowMs));
+  const dueDayMs = getIstDayStartMs(nextDueAtIso);
+  const nowDayMs = getIstDayStartMs(nowMs);
   const daysRemaining = Math.round((dueDayMs - nowDayMs) / 86_400_000);
 
   if (daysRemaining < 0) {
@@ -562,8 +559,8 @@ export function formatDaysCountdown(targetIso: string | null | undefined, nowMs:
   if (!targetIso) {
     return { days: null, label: 'Not scheduled', isOverdue: false, isSoon: false };
   }
-  const targetDayMs = toUtcDayStartMs(targetIso);
-  const nowDayMs = toUtcDayStartMs(new Date(nowMs));
+  const targetDayMs = getIstDayStartMs(targetIso);
+  const nowDayMs = getIstDayStartMs(nowMs);
   const days = Math.round((targetDayMs - nowDayMs) / 86_400_000);
   if (days < 0) {
     return {

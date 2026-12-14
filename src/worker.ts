@@ -70,8 +70,33 @@ export default {
       });
     }
 
+    const reqPath = (url.pathname || '/').toLowerCase();
+    const blockedAssetProbe =
+      /^\/(\.env|\.git|src\/|node_modules\/|data\/|migrations\/|prisma\/|functions\/|wrangler\.|package(-lock)?\.json$|bun\.lock$|tsconfig\.json$|vite\.config\.|server\.ts$|metadata\.json$)/.test(
+        reqPath
+      ) || /\.(map|sqlite|sqlite3|db|sql|bak|log)$/i.test(reqPath);
+    if (blockedAssetProbe) {
+      return new Response('Not Found', {
+        status: 404,
+        headers: {
+          'Content-Type': 'text/plain',
+          'X-Content-Type-Options': 'nosniff',
+          'X-Robots-Tag': 'noindex, nofollow',
+        },
+      });
+    }
+
     if (env?.ASSETS) {
-      return env.ASSETS.fetch(request);
+      const assetRes = await env.ASSETS.fetch(request);
+      const headers = new Headers(assetRes.headers);
+      headers.set('X-Content-Type-Options', 'nosniff');
+      headers.set('Referrer-Policy', 'strict-origin-when-cross-origin');
+      headers.set('X-Robots-Tag', 'noindex, nofollow');
+      return new Response(assetRes.body, {
+        status: assetRes.status,
+        statusText: assetRes.statusText,
+        headers,
+      });
     }
 
     return new Response('Not Found', { status: 404 });

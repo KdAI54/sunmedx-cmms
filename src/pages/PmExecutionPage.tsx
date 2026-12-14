@@ -17,6 +17,7 @@ import { CriticalityTag, SkeletonTable } from '../components/ClinicalBadges';
 import { useAuth } from '../context/AuthContext';
 import type { PmExecutionRecord, PreventiveMaintenanceSchedule, WorkOrder } from '../types/cmms';
 import type { PmEvaluation } from '../utils/cmmsRules';
+import { formatIstDate, formatIstDateTimeWithSeconds } from '../utils/istDate';
 import { buildPmCertificatePdf, type PmCertificatePdfPayload } from '../utils/pmCertificatePdf';
 import {
   evaluateChecklistProgress,
@@ -87,7 +88,7 @@ export const PmExecutionPage: React.FC<{ pmId: string }> = ({ pmId }) => {
   const [notes, setNotes] = useState('');
   const [signedBy, setSignedBy] = useState(user?.name || '');
   const [nowDisplay, setNowDisplay] = useState(
-    () => new Date().toISOString().replace('T', ' ').slice(0, 19) + ' UTC'
+    () => formatIstDateTimeWithSeconds(Date.now(), true)
   );
   const [hasSignature, setHasSignature] = useState(false);
   const [execError, setExecError] = useState<string | null>(null);
@@ -119,7 +120,7 @@ export const PmExecutionPage: React.FC<{ pmId: string }> = ({ pmId }) => {
 
   useEffect(() => {
     const timer = setInterval(() => {
-      setNowDisplay(new Date().toISOString().replace('T', ' ').slice(0, 19) + ' UTC');
+      setNowDisplay(formatIstDateTimeWithSeconds(Date.now(), true));
     }, 30_000);
     return () => clearInterval(timer);
   }, []);
@@ -307,7 +308,7 @@ export const PmExecutionPage: React.FC<{ pmId: string }> = ({ pmId }) => {
         assetSerial: pm?.assetSerial,
         departmentName: pm?.departmentName,
         checklistCode: pm?.checklistTemplateId || 'CHK-STD-GEN',
-        standardClause: pm?.standardClause || 'NABH',
+        standardClause: 'NABH',
         performedBy: signedBy.trim(),
         performedAt,
         nextDueAt: res.nextDueAt || pm?.nextDueAt || performedAt,
@@ -380,14 +381,14 @@ export const PmExecutionPage: React.FC<{ pmId: string }> = ({ pmId }) => {
               <p className="mt-1 text-sm text-slate-700 dark:text-slate-300">
                 {pm.assetName} ({pm.checklistTemplateId}) · Signed by{' '}
                 <strong>{pdfPayload.performedBy}</strong> at{' '}
-                <span className="font-mono">{performedAt.slice(0, 19).replace('T', ' ')} UTC</span>
+                <span className="font-mono">{formatIstDateTimeWithSeconds(performedAt, true)}</span>
               </p>
 
               <div className="mt-4 grid grid-cols-1 gap-3 rounded-xl border border-slate-200 bg-white p-4 text-xs sm:grid-cols-3 dark:border-slate-800 dark:bg-slate-900">
                 <div>
                   <p className="text-slate-500">Recalculated Next PM Due</p>
                   <p className="mt-0.5 font-mono text-sm font-bold text-slate-900 dark:text-slate-100">
-                    {response.nextDueAt.slice(0, 10)}
+                    {formatIstDate(response.nextDueAt)}
                   </p>
                 </div>
                 <div>
@@ -500,7 +501,7 @@ export const PmExecutionPage: React.FC<{ pmId: string }> = ({ pmId }) => {
                 {pm.checklistTemplateId}
               </span>
               <span className="rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 font-mono text-[11px] font-medium text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300">
-                {pm.standardClause} · {pm.triggerType}
+                NABH 6th Edition · {pm.triggerType}
               </span>
               {pm.assetCriticality && <CriticalityTag criticality={pm.assetCriticality} />}
             </div>
@@ -516,7 +517,7 @@ export const PmExecutionPage: React.FC<{ pmId: string }> = ({ pmId }) => {
               <span>
                 Due Date:{' '}
                 <strong className="font-mono text-slate-800 dark:text-slate-200">
-                  {pm.nextDueAt.slice(0, 10)}
+                  {formatIstDate(pm.nextDueAt)}
                 </strong>{' '}
                 ({urgencyInfo.countdownLabel})
               </span>

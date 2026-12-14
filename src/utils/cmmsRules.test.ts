@@ -7,6 +7,7 @@ import {
   calculateMtbfAndMttr,
   calculateVendorScore,
   canCloseWorkOrder,
+  computeNabhReadinessReport,
   derivePriorityFromCriticality,
   evaluateCalibrationStatus,
   evaluateContractStatus,
@@ -19,6 +20,7 @@ import {
   parsePartsUsed,
   serializePartsUsed,
 } from './cmmsRules';
+import { formatIstDate, formatIstDateTime, formatIstTime, getIstDateKey, isTodayIst } from './istDate';
 import type { ComplianceRecord } from '../types/cmms';
 
 test('calculateAssetRiskScore weights life support, age, failures, and blocks', () => {
@@ -180,14 +182,14 @@ test('evaluateCalibrationStatus blocks out-of-tolerance or overdue calibrations'
   assert.equal(expiredCal.isClinicallyBlocked, true);
 });
 
-test('calculateComplianceReadiness computes clause readiness percentage by standard', () => {
+test('calculateComplianceReadiness and computeNabhReadinessReport evaluate 6 NABH areas', () => {
   const records: ComplianceRecord[] = [
     {
       id: 'c1',
       hospitalId: 'h1',
       standard: 'NABH',
-      clauseId: 'FMS.4.a',
-      clauseName: 'Life support PM compliance',
+      clauseId: 'EQP-INV',
+      clauseName: 'Equipment Inventory and Logs',
       status: 'COMPLIANT',
       evidenceWorkOrderIds: [],
       evidenceCalibrationIds: [],
@@ -197,31 +199,65 @@ test('calculateComplianceReadiness computes clause readiness percentage by stand
       id: 'c2',
       hospitalId: 'h1',
       standard: 'NABH',
-      clauseId: 'FMS.4.b',
-      clauseName: 'Calibration traceability',
+      clauseId: 'CAL-TRACE',
+      clauseName: 'Calibration',
       status: 'GAP',
-      evidenceWorkOrderIds: [],
-      evidenceCalibrationIds: [],
-      lastCheckedAt: '2026-12-01T00:00:00Z',
-    },
-    {
-      id: 'c3',
-      hospitalId: 'h1',
-      standard: 'JCI',
-      clauseId: 'FMS.8',
-      clauseName: 'Medical equipment inspection',
-      status: 'COMPLIANT',
       evidenceWorkOrderIds: [],
       evidenceCalibrationIds: [],
       lastCheckedAt: '2026-12-01T00:00:00Z',
     },
   ];
   const summary = calculateComplianceReadiness(records);
-  assert.equal(summary.overallScore, 67);
-  assert.equal(summary.compliantClauses, 2);
+  assert.equal(summary.overallScore, 50);
+  assert.equal(summary.compliantClauses, 1);
   assert.equal(summary.gapClauses, 1);
-  assert.equal(summary.byStandard.find((s) => s.standard === 'NABH')?.score, 50);
-  assert.equal(summary.byStandard.find((s) => s.standard === 'JCI')?.score, 100);
+
+  const now = new Date('2026-12-10T10:00:00.000Z').getTime();
+  const report = computeNabhReadinessReport({
+    nowMs: now,
+    assets: [
+      { id: 'ast-1', name: 'Ventilator #1', serialNumber: 'SN-1', umdnsCode: '17429', status: 'ACTIVE', riskScore: 80, criticality: 'LIFE_SUPPORT', runHours: 1000, useCycles: 100 },
+      { id: 'ast-2', name: 'BGA #1', serialNumber: 'SN-2', umdnsCode: '15014', status: 'CLINICALLY_BLOCKED', riskScore: 90, criticality: 'DIAGNOSTIC', runHours: 500, useCycles: 200 },
+    ],
+    pmSchedules: [
+      { id: 'pm-1', assetId: 'ast-1', assetName: 'Ventilator #1', triggerType: 'CALENDAR', logicOperator: 'OR', nextDueAt: new Date(now + 4 * 86400_000).toISOString(), thresholdValue: null, thresholdOperator: null, status: 'DUE_SOON', overdueBlockDays: 14 },
+      { id: 'pm-2', assetId: 'ast-2', assetName: 'BGA #1', triggerType: 'CALENDAR', logicOperator: 'OR', nextDueAt: new Date(now - 5 * 86400_000).toISOString(), thresholdValue: null, thresholdOperator: null, status: 'OVERDUE', overdueBlockDays: 14 },
+    ],
+    calibrations: [
+      { id: 'cal-1', assetId: 'ast-1', assetName: 'Ventilator #1', result: 'PASS', nextDueAt: new Date(now + 90 * 86400_000).toISOString(), isClinicallyBlocked: false, assetStatus: 'ACTIVE', certificateFileName: 'cert1.pdf' },
+      { id: 'cal-2', assetId: 'ast-2', assetName: 'BGA #1', result: 'FAIL', nextDueAt: new Date(now + 180 * 86400_000).toISOString(), isClinicallyBlocked: true, assetStatus: 'CLINICALLY_BLOCKED', certificateFileName: 'cert2.pdf' },
+    ],
+    callLogs: [
+      { id: 'CL-0001', assetId: 'ast-2', assetName: 'BGA #1', assetFreeText: null, receivedAt: new Date(now - 5 * 3600_000).toISOString(), priority: 'Critical', status: 'New', acknowledgedAt: null, linkedWorkOrderId: null },
+      { id: 'CL-0002', assetId: 'ast-1', assetName: 'Ventilator #1', assetFreeText: null, receivedAt: new Date(now - 30 * 60_000).toISOString(), priority: 'High', status: 'Acknowledged', acknowledgedAt: new Date(now - 20 * 60_000).toISOString(), linkedWorkOrderId: null },
+    ],
+    workOrders: [
+      { id: 'wo-1', assetId: 'ast-1', assetName: 'Ventilator #1', type: 'CORRECTIVE', status: 'CLOSED', priority: 'CRITICAL', capaRequired: true, reportedAt: new Date(now - 3 * 86400_000).toISOString(), slaDeadline: new Date(now - 2 * 86400_000).toISOString() },
+    ],
+    capaRecords: [
+      { id: 'capa-1', workOrderId: 'wo-1', actionStatus: 'VERIFIED', rootCauseWhy1: 'Seal wear', correctiveAction: 'Replaced diaphragm' },
+    ],
+    staffMembers: [
+      { id: 'u-1', name: 'Ananya Sharma', role: 'BME_HEAD', qualification: 'M.Tech Biomedical Eng.' },
+    ],
+  });
+
+  assert.equal(report.totalAreas, 6);
+  assert.equal(report.readyCount, 3);
+  assert.equal(report.partialCount, 2);
+  assert.equal(report.gapCount, 1);
+  assert.equal(report.indicatorTitle, 'Internal readiness indicator');
+  assert.equal(report.indicatorNote, 'Self-assessment from your records. Not an accreditation score.');
+});
+
+test('istDate formats DD-MM-YYYY and 12-hour IST times accurately', () => {
+  const iso = '2026-12-10T18:45:00.000Z'; // 11-12-2026, 12:15 AM IST
+  assert.equal(formatIstDate(iso), '11-12-2026');
+  assert.equal(formatIstTime(iso, true), '12:15 AM IST');
+  assert.equal(formatIstDateTime(iso, true), '11-12-2026, 12:15 AM IST');
+  assert.equal(getIstDateKey(iso), '2026-12-11');
+  assert.equal(isTodayIst(iso, new Date('2026-12-10T19:00:00.000Z').getTime()), true);
+  assert.equal(isTodayIst(iso, new Date('2026-12-10T18:00:00.000Z').getTime()), false);
 });
 
 test('calculateMtbfAndMttr, calculateVendorScore, and contract/priority helpers', () => {

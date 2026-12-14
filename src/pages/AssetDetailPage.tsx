@@ -42,6 +42,7 @@ import type {
 } from '../types/cmms';
 import { getCalibrationRowStatus, type CalibrationRowStatus } from '../utils/cmmsRules';
 import { buildEquipmentTagPdf } from '../utils/equipmentTagPdf';
+import { formatIstDate, formatIstDateTime, getIstDateKey } from '../utils/istDate';
 import { formatDaysCountdown } from '../utils/pmChecklists';
 import { CallPriorityBadge, CallStatusBadge } from './CallLogPage';
 
@@ -247,7 +248,7 @@ export const ServiceHistoryTimeline: React.FC<{
 
     const seenPmTimestamps = new Set<string>();
     for (const ex of pmExecutions) {
-      seenPmTimestamps.add(`${ex.pmScheduleId}:${ex.performedAt.slice(0, 10)}`);
+      seenPmTimestamps.add(`${ex.pmScheduleId}:${getIstDateKey(ex.performedAt)}`);
       items.push({
         id: `pmx-${ex.id}`,
         date: ex.performedAt,
@@ -263,7 +264,7 @@ export const ServiceHistoryTimeline: React.FC<{
 
     for (const pm of pmSchedules) {
       if (pm.lastCompletedAt) {
-        const key = `${pm.id}:${pm.lastCompletedAt.slice(0, 10)}`;
+        const key = `${pm.id}:${getIstDateKey(pm.lastCompletedAt)}`;
         if (seenPmTimestamps.has(key)) continue;
         const isCompleted = pm.status === 'COMPLETED' || Boolean(pm.lastCompletedAt);
         items.push({
@@ -272,7 +273,7 @@ export const ServiceHistoryTimeline: React.FC<{
           kind: 'PM',
           tone: isCompleted ? 'green' : 'amber',
           typeLabel: isCompleted ? 'PM Completed' : 'PM Pending',
-          title: `${pm.checklistTemplateId} (${pm.standardClause})`,
+          title: `${pm.checklistTemplateId} (${pm.triggerType})`,
           technician: pm.assignedTo,
           findings: pm.lastChecklistNotes || `Scheduled ${pm.triggerType} preventive protocol completed.`,
           status: pm.status === 'OVERDUE' ? 'COMPLETED (PAST CYCLE)' : pm.status,
@@ -347,7 +348,7 @@ export const ServiceHistoryTimeline: React.FC<{
                       </span>
                     </div>
                     <span className="font-mono text-xs text-slate-500 dark:text-slate-400">
-                      {ev.date.slice(0, 10)}
+                      {formatIstDate(ev.date)}
                     </span>
                   </div>
 
@@ -627,7 +628,7 @@ export const AssetDetailPage: React.FC<{ assetId: string; qrMode?: boolean }> = 
             <div>
               <p className="text-sm font-bold tracking-wide">
                 {blockedCal
-                  ? `⊘ CLINICALLY BLOCKED — Calibration failed ${blockedCal.performedAt.slice(0, 10)}. Clear block after re-calibration.`
+                  ? `⊘ CLINICALLY BLOCKED — Calibration failed ${formatIstDate(blockedCal.performedAt)}. Clear block after re-calibration.`
                   : overduePm
                     ? `⊘ CLINICALLY BLOCKED — Overdue PM (${overduePm.checklistTemplateId}) past clinical safety threshold. Clear block after PM sign-off.`
                     : '⊘ CLINICALLY BLOCKED — Device flagged out of clinical service pending biomedical clearance.'}
@@ -743,13 +744,13 @@ export const AssetDetailPage: React.FC<{ assetId: string; qrMode?: boolean }> = 
               <div>
                 <dt className="text-slate-500">Install Date</dt>
                 <dd className="mt-1 font-mono font-semibold text-slate-900 dark:text-slate-100">
-                  {asset.installationDate.slice(0, 10)}
+                  {formatIstDate(asset.installationDate)}
                 </dd>
               </div>
               <div>
                 <dt className="text-slate-500">Warranty Expiry</dt>
                 <dd className="mt-1 font-mono font-semibold text-slate-900 dark:text-slate-100">
-                  {asset.warrantyExpiry.slice(0, 10)}
+                  {formatIstDate(asset.warrantyExpiry)}
                 </dd>
               </div>
               <div>
@@ -773,7 +774,7 @@ export const AssetDetailPage: React.FC<{ assetId: string; qrMode?: boolean }> = 
               <div>
                 <dt className="text-slate-500">Last Updated</dt>
                 <dd className="mt-1 font-mono font-semibold text-slate-900 dark:text-slate-100">
-                  {asset.updatedAt.slice(0, 10)}
+                  {formatIstDate(asset.updatedAt)}
                 </dd>
               </div>
             </dl>
@@ -808,7 +809,7 @@ export const AssetDetailPage: React.FC<{ assetId: string; qrMode?: boolean }> = 
               </div>
               <div className="mt-2 flex items-baseline justify-between gap-2">
                 <p className="font-mono text-lg font-bold text-slate-900 tabular-nums dark:text-slate-100">
-                  {nextPm ? nextPm.nextDueAt.slice(0, 10) : 'Not Scheduled'}
+                  {nextPm ? formatIstDate(nextPm.nextDueAt) : 'Not Scheduled'}
                 </p>
                 <span
                   className={`text-xs font-semibold ${
@@ -848,7 +849,7 @@ export const AssetDetailPage: React.FC<{ assetId: string; qrMode?: boolean }> = 
                 <>
                   <div className="mt-2 flex items-center justify-between gap-2">
                     <p className="font-mono text-lg font-bold text-slate-900 tabular-nums dark:text-slate-100">
-                      {latestCal.performedAt.slice(0, 10)}
+                      {formatIstDate(latestCal.performedAt)}
                     </p>
                     <span
                       className={`rounded-md border px-2 py-0.5 font-mono text-[11px] font-bold ${
@@ -870,7 +871,7 @@ export const AssetDetailPage: React.FC<{ assetId: string; qrMode?: boolean }> = 
                             : 'text-slate-600 dark:text-slate-300'
                       }`}
                     >
-                      Next due {latestCal.nextDueAt.slice(0, 10)} ({nextCalCountdown.label})
+                      Next due {formatIstDate(latestCal.nextDueAt)} ({nextCalCountdown.label})
                     </span>
                     <button
                       type="button"
@@ -901,7 +902,7 @@ export const AssetDetailPage: React.FC<{ assetId: string; qrMode?: boolean }> = 
                   </p>
                   <div className="mt-2 flex items-center justify-between text-xs">
                     <span className="font-mono text-slate-600 dark:text-slate-300">
-                      Expires {contract.endDate.slice(0, 10)} · {contractCountdown.label}
+                      Expires {formatIstDate(contract.endDate)} · {contractCountdown.label}
                     </span>
                     <button
                       type="button"
@@ -1060,10 +1061,10 @@ export const AssetDetailPage: React.FC<{ assetId: string; qrMode?: boolean }> = 
                           </span>
                         </td>
                         <td className="px-4 py-3 font-mono text-xs text-slate-600 tabular-nums whitespace-nowrap dark:text-slate-300">
-                          {c.performedAt.slice(0, 10)}
+                          {formatIstDate(c.performedAt)}
                         </td>
                         <td className="px-4 py-3 font-mono text-xs text-slate-600 tabular-nums whitespace-nowrap dark:text-slate-300">
-                          {c.nextDueAt.slice(0, 10)}
+                          {formatIstDate(c.nextDueAt)}
                         </td>
                         <td
                           className={`px-4 py-3 text-right font-mono text-xs font-semibold tabular-nums whitespace-nowrap ${
@@ -1175,7 +1176,7 @@ export const AssetDetailPage: React.FC<{ assetId: string; qrMode?: boolean }> = 
                         {wo.faultDescription}
                       </p>
                       <p className="mt-1 text-xs text-slate-500">
-                        Reported {wo.reportedAt.slice(0, 10)} · Assigned: {wo.assignedTo}
+                        Reported {formatIstDate(wo.reportedAt)} · Assigned: {wo.assignedTo}
                       </p>
                     </div>
                     <div className="flex items-center gap-3 shrink-0">
@@ -1265,7 +1266,7 @@ export const AssetDetailPage: React.FC<{ assetId: string; qrMode?: boolean }> = 
                       {cl.complaintDescription}
                     </p>
                     <p className="mt-1 text-xs text-slate-500">
-                      {new Date(cl.receivedAt).toLocaleString()} · {cl.callerName} ({cl.callerDepartment}) · {cl.channel}
+                      {formatIstDateTime(cl.receivedAt, true)} · {cl.callerName} ({cl.callerDepartment}) · {cl.channel}
                     </p>
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
@@ -1354,13 +1355,13 @@ export const AssetDetailPage: React.FC<{ assetId: string; qrMode?: boolean }> = 
               <div>
                 <p className="text-slate-500">Calibration Date</p>
                 <p className="mt-0.5 font-mono font-semibold text-slate-900 dark:text-slate-100">
-                  {selectedCert.performedAt.slice(0, 10)}
+                  {formatIstDate(selectedCert.performedAt)}
                 </p>
               </div>
               <div>
                 <p className="text-slate-500">Next Calibration Due</p>
                 <p className="mt-0.5 font-mono font-semibold text-slate-900 dark:text-slate-100">
-                  {selectedCert.nextDueAt.slice(0, 10)}
+                  {formatIstDate(selectedCert.nextDueAt)}
                 </p>
               </div>
               <div className="col-span-2 sm:col-span-3">

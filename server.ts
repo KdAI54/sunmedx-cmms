@@ -19,6 +19,7 @@ function readNodeRuntimeEnv(): RuntimeEnv {
     BREVO_API_KEY: process.env.BREVO_API_KEY,
     RESEND_API_KEY: process.env.RESEND_API_KEY,
     LEAD_ALERT_TO_EMAIL: process.env.LEAD_ALERT_TO_EMAIL,
+    LEAD_ALERT_TO_EMAI: process.env.LEAD_ALERT_TO_EMAI,
     LEAD_ALERT_FROM_EMAIL: process.env.LEAD_ALERT_FROM_EMAIL,
     RAZORPAY_KEY_ID: process.env.RAZORPAY_KEY_ID,
     RAZORPAY_KEY_SECRET: process.env.RAZORPAY_KEY_SECRET,
@@ -44,6 +45,12 @@ async function readIncomingBody(req: express.Request): Promise<Uint8Array | unde
 async function startServer() {
   initSchemaAndSeed();
 
+  const nodeDb = createNodeSqliteClient();
+  const { ensureDailyDemoResetAsync } = await import('./src/db/seedData.ts');
+  await ensureDailyDemoResetAsync(nodeDb).catch((err) => {
+    console.error('Startup demo reset error:', err);
+  });
+
   // Initial background SLA/PM/Calibration/Contract sweep + periodic 5-min check
   runBackgroundChecks();
   setInterval(() => {
@@ -54,7 +61,6 @@ async function startServer() {
     }
   }, 5 * 60 * 1000);
 
-  const nodeDb = createNodeSqliteClient();
   const nodeStore = createLocalMediaStore();
   const nodeApiApp = createApiApp({
     legacyVerifyPassword: verifyPassword,
@@ -67,6 +73,24 @@ async function startServer() {
 
   const app = express();
   app.disable('x-powered-by');
+
+  app.use((req, res, next) => {
+    const reqPath = (req.path || '/').toLowerCase();
+    const isProd = process.env.NODE_ENV === 'production';
+    const alwaysBlocked =
+      /^\/(\.env|\.git|data\/|migrations\/|prisma\/|functions\/|wrangler\.|package(-lock)?\.json$|bun\.lock$|tsconfig\.json$|vite\.config\.|server\.ts$|metadata\.json$)/.test(
+        reqPath
+      ) || /\.(map|sqlite|sqlite3|db|sql|bak|log)$/i.test(reqPath);
+    const prodOnlyBlocked = isProd && /^\/(src|node_modules)\//.test(reqPath);
+    if (alwaysBlocked || prodOnlyBlocked) {
+      res.status(404).type('text/plain').send('Not Found');
+      return;
+    }
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+    next();
+  });
 
   // Delegate all /api/* traffic to the shared Hono edge/node API router
   app.use('/api', async (req, res, next) => {

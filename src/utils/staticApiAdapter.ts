@@ -41,12 +41,14 @@ import type {
   WorkOrderPhoto,
   WorkOrderStatus,
 } from '../types/cmms';
+import { buildDynamicHospitalSeed } from '../db/seedData';
 import {
   calculateAssetRiskScore,
   calculateComplianceReadiness,
   calculateMtbfAndMttr,
   calculateVendorScore,
   canCloseWorkOrder,
+  computeNabhReadinessReport,
   derivePriorityFromCriticality,
   evaluateCalibrationStatus,
   evaluateContractStatus,
@@ -54,9 +56,24 @@ import {
   evaluateSlaStatus,
   mapCallPriorityToWoPriority,
 } from './cmmsRules';
+import {
+  formatIstDate,
+  getIstDateKey,
+  isTodayIst,
+  istDateRangeToIsoBounds,
+} from './istDate';
 import { getChecklistStepsForTemplate, isStepOutOfTolerance } from './pmChecklists';
 
 const STORAGE_KEY = 'sunmedx_static_store_v1';
+
+const STAFF_QUALIFICATION_MAP: Record<UserRole, string> = {
+  SUPER_ADMIN: 'Certified Clinical Engineering Systems Lead',
+  BME_HEAD: 'M.Tech Biomedical Eng. · Clinical Safety & NABH Assessor',
+  BME_TECHNICIAN: 'B.E. Biomedical · OEM Ventilator & Defib Certified',
+  CALIBRATION_LAB: 'NABL Accredited Calibration Metrologist',
+  VENDOR: 'OEM Factory-Trained Field Service Engineer',
+  HOSPITAL_ADMIN: 'MHA Healthcare Operations & Quality Governance',
+};
 
 interface StoredUser extends AuthUser {
   passwordHash: string;
@@ -112,6 +129,8 @@ interface StaticStore {
   saasInvoices: SaasInvoice[];
   callLogs: CallLog[];
   callLogActivities: CallLogActivity[];
+  demoLastResetIstDate?: string;
+  loginAttempts?: Record<string, { count: number; resetAt: number }>;
 }
 
 export class StaticApiError extends Error {
@@ -207,831 +226,112 @@ function decodeToken(token: string | null): { id: string; role: UserRole } | nul
   }
 }
 
-function makeEvidenceSvg(title: string, code: string, metric: string, accent: string): string {
-  return `data:image/svg+xml;utf8,${encodeURIComponent(
-    `<svg xmlns="http://www.w3.org/2000/svg" width="480" height="320" viewBox="0 0 480 320">
-      <rect width="480" height="320" fill="#0F1E2E"/>
-      <rect x="20" y="20" width="440" height="280" rx="12" fill="#16293D" stroke="${accent}" stroke-width="2"/>
-      <text x="40" y="58" fill="#94A3B8" font-family="monospace" font-size="14">${code}</text>
-      <text x="40" y="96" fill="#F8FAFC" font-family="sans-serif" font-size="20" font-weight="bold">${title}</text>
-      <path d="M40 190 L110 190 L135 140 L165 230 L195 160 L220 190 L440 190" fill="none" stroke="${accent}" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
-      <rect x="40" y="242" width="400" height="36" rx="6" fill="#0F1E2E"/>
-      <text x="56" y="265" fill="#E2E8F0" font-family="monospace" font-size="13">${metric}</text>
-    </svg>`
-  )}`;
+function computeNabhReportFromStore(store: StaticStore, nowMs: number = Date.now()) {
+  return computeNabhReadinessReport({
+    assets: store.assets.map((a) => enrichAsset(store, a)),
+    pmSchedules: store.pmSchedules.map((pm) => enrichPm(store, pm)),
+    calibrations: store.calibrations.map((cal) => enrichCalibration(store, cal)),
+    callLogs: store.callLogs.map((cl) => enrichCallLog(store, cl)),
+    workOrders: store.workOrders.map((wo) => enrichWorkOrder(store, wo)),
+    capaRecords: store.capas,
+    staffMembers: store.users
+      .filter((u) => u.active && ['BME_HEAD', 'BME_TECHNICIAN', 'CALIBRATION_LAB', 'VENDOR', 'SUPER_ADMIN'].includes(u.role))
+      .map((u) => ({
+        id: u.id,
+        name: u.name,
+        role: u.role,
+        qualification: STAFF_QUALIFICATION_MAP[u.role] || 'Biomedical Engineering Specialist',
+      })),
+    nowMs,
+  });
 }
 
 function createInitialStore(): StaticStore {
-  const nowMs = Date.now();
-  const nowIso = new Date(nowMs).toISOString();
-  const isoOffsetDays = (days: number) => new Date(nowMs + days * 24 * 60 * 60 * 1000).toISOString();
-  const isoOffsetHours = (hours: number) => new Date(nowMs + hours * 60 * 60 * 1000).toISOString();
-
-  const hospital: Hospital = {
-    id: 'hosp-01',
-    name: 'SunMedX Flagship Medical Center',
-    code: 'SMX-MUM-01',
-    city: 'Mumbai',
-  };
-
-  const departments: Department[] = [
-    { id: 'dept-icu', hospitalId: 'hosp-01', name: 'ICU & Critical Care', floor: 'Floor 4, East Wing', headName: 'Dr. Kavita Rao' },
-    { id: 'dept-img', hospitalId: 'hosp-01', name: 'Diagnostic Imaging', floor: 'Floor 1, West Wing', headName: 'Dr. Arjun Deshmukh' },
-    { id: 'dept-ot', hospitalId: 'hosp-01', name: 'Operating Theatre Complex', floor: 'Floor 3, Central Block', headName: 'Dr. Meera Iyer' },
-  ];
-
-  const vendors: Vendor[] = [
-    {
-      id: 'vend-01',
-      name: 'Dräger MedTech India Services',
-      contactName: 'Rohan Kulkarni',
-      email: 'service@draeger-amc.com',
-      phone: '+91 22 4092 1800',
-      address: 'Andheri East, Mumbai 400093',
-      performanceScore: 94.2,
-      avgResponseTime: 1.8,
-      firstTimeFixRate: 91.5,
-      slaComplianceRate: 96.0,
-      portalAccess: true,
-    },
-    {
-      id: 'vend-02',
-      name: 'GE Healthcare Precision Care',
-      contactName: 'Sneha Nair',
-      email: 'support@ge-precision.in',
-      phone: '+91 22 6120 4400',
-      address: 'BKC Tower B, Mumbai 400051',
-      performanceScore: 87.6,
-      avgResponseTime: 3.4,
-      firstTimeFixRate: 84.0,
-      slaComplianceRate: 89.5,
-      portalAccess: true,
-    },
-  ];
-
+  const seed = buildDynamicHospitalSeed(Date.now());
   const users: StoredUser[] = [
-    { id: 'usr-super', email: 'admin@sunmedx.org', name: 'Workspace Super Admin', role: 'SUPER_ADMIN', departmentId: null, vendorId: null, passwordHash: '', active: true, createdAt: nowIso },
-    { id: 'usr-head', email: 'bme.head@sunmedx.org', name: 'Ananya Sharma (BME Head)', role: 'BME_HEAD', departmentId: null, vendorId: null, passwordHash: '', active: true, createdAt: nowIso },
-    { id: 'usr-tech', email: 'tech@sunmedx.org', name: 'Rajesh Patel (Sr. BME Tech)', role: 'BME_TECHNICIAN', departmentId: 'dept-icu', vendorId: null, passwordHash: '', active: true, createdAt: nowIso },
-    { id: 'usr-admin', email: 'admin.exec@sunmedx.org', name: 'Dr. Suresh Menon (Medical Dir.)', role: 'HOSPITAL_ADMIN', departmentId: null, vendorId: null, passwordHash: '', active: true, createdAt: nowIso },
-    { id: 'usr-vendor', email: 'service@draeger-amc.com', name: 'Rohan Kulkarni (Dräger AMC)', role: 'VENDOR', departmentId: null, vendorId: 'vend-01', passwordHash: '', active: true, createdAt: nowIso },
-    { id: 'usr-lab', email: 'lab@nabl-cal.org', name: 'Priya Iyer (NABL Calibration Lab)', role: 'CALIBRATION_LAB', departmentId: null, vendorId: null, passwordHash: '', active: true, createdAt: nowIso },
-  ];
-
-  const rawAssets: Array<[
-    string, string, string, string, string, string, string, string,
-    AssetCriticality, string, string, string, number, number, string, string, AssetStatus, number, number, number
-  ]> = [
-    ['ast-001', 'dept-icu', 'ICU Mechanical Ventilator #1', 'Dräger', 'Evita V800', 'SN-EV8-4401', '14-361', 'ECRI-14361', 'LIFE_SUPPORT', '2022-03-15', '2022-04-01', '2025-04-01', 10, 2850000, 'ICU Bed 01', 'v2.4.1', 'ACTIVE', 44, 6820, 412],
-    ['ast-002', 'dept-icu', 'ICU Mechanical Ventilator #2', 'Dräger', 'Evita V800', 'SN-EV8-4402', '14-361', 'ECRI-14361', 'LIFE_SUPPORT', '2017-01-10', '2017-02-01', '2020-02-01', 8, 2650000, 'ICU Bed 02', 'v2.1.0', 'CLINICALLY_BLOCKED', 88, 18400, 1290],
-    ['ast-003', 'dept-icu', 'Multiparameter Patient Monitor #1', 'Philips', 'IntelliVue MX800', 'SN-MX8-9012', '12-636', 'ECRI-12636', 'LIFE_SUPPORT', '2023-05-10', '2023-06-01', '2026-06-01', 8, 920000, 'ICU Bed 03', 'v4.0.3', 'ACTIVE', 22, 5400, 610],
-    ['ast-004', 'dept-icu', 'Biphasic Defibrillator & AED', 'Zoll', 'R Series ALS', 'SN-ZRS-3310', '11-134', 'ECRI-11134', 'LIFE_SUPPORT', '2021-07-12', '2021-08-01', '2024-08-01', 8, 640000, 'ICU Crash Cart A', 'v3.2.0', 'UNDER_MAINTENANCE', 74, 1950, 285],
-    ['ast-005', 'dept-icu', 'Syringe Infusion Pump #1', 'B. Braun', 'Perfusor Space', 'SN-BBP-7711', '13-217', 'ECRI-13217', 'LIFE_SUPPORT', '2024-01-05', '2024-01-20', '2027-01-20', 7, 135000, 'ICU Bed 04', 'v1.9.4', 'ACTIVE', 18, 4120, 890],
-    ['ast-006', 'dept-icu', 'Continuous Renal Replacement Unit', 'Baxter', 'PrisMax v2', 'SN-BXP-1109', '11-218', 'ECRI-11218', 'LIFE_SUPPORT', '2020-09-14', '2020-10-01', '2023-10-01', 7, 1950000, 'ICU Isolation Bay 1', 'v2.8.0', 'ACTIVE', 56, 7300, 320],
-    ['ast-007', 'dept-icu', 'Neonatal Radiant Warmer', 'GE Healthcare', 'Giraffe Omnibed', 'SN-GEG-6610', '12-084', 'ECRI-12084', 'LIFE_SUPPORT', '2022-11-11', '2022-12-01', '2025-12-01', 9, 1180000, 'NICU Step-Down 2', 'v3.0.1', 'ACTIVE', 26, 6100, 240],
-    ['ast-008', 'dept-img', '64-Slice CT Scanner', 'GE Healthcare', 'Revolution EVO', 'SN-GCT-8820', '13-469', 'ECRI-13469', 'DIAGNOSTIC', '2019-04-01', '2019-05-15', '2022-05-15', 10, 38500000, 'Radiology CT Bay 1', 'v5.4.2', 'ACTIVE', 62, 11200, 14500],
-    ['ast-009', 'dept-img', '1.5T MRI Imaging System', 'Siemens Healthineers', 'MAGNETOM Altea', 'SN-SMR-2041', '16-260', 'ECRI-16260', 'DIAGNOSTIC', '2021-02-18', '2021-04-10', '2024-04-10', 12, 72000000, 'MRI Suite 01', 'v6.1.0', 'ACTIVE', 39, 9800, 8400],
-    ['ast-010', 'dept-img', 'Portable Digital X-Ray C-Arm', 'Siemens Healthineers', 'Cios Select', 'SN-SCS-5530', '14-490', 'ECRI-14490', 'DIAGNOSTIC', '2023-08-01', '2023-08-22', '2026-08-22', 10, 4800000, 'Imaging Bay 3', 'v2.2.1', 'ACTIVE', 21, 2100, 980],
-    ['ast-011', 'dept-img', 'Echocardiography Ultrasound', 'Philips', 'EPIQ CVx', 'SN-PEC-9120', '14-278', 'ECRI-14278', 'DIAGNOSTIC', '2022-06-15', '2022-07-01', '2025-07-01', 8, 6200000, 'Cardiology Echo Room', 'v7.0.2', 'UNDER_MAINTENANCE', 58, 5200, 3100],
-    ['ast-012', 'dept-img', '12-Lead Diagnostic ECG Cart', 'GE Healthcare', 'MAC 5500 HD', 'SN-GMC-3112', '11-407', 'ECRI-11407', 'DIAGNOSTIC', '2016-05-01', '2016-05-20', '2019-05-20', 8, 380000, 'Cardiology OPD', 'v1.4.0', 'ACTIVE', 67, 8900, 9200],
-    ['ast-013', 'dept-img', 'Automated Hematology Analyzer', 'Sysmex', 'XN-1000', 'SN-SXN-4490', '15-104', 'ECRI-15104', 'DIAGNOSTIC', '2023-01-12', '2023-02-01', '2026-02-01', 8, 3200000, 'Central Pathology Lab', 'v3.5.0', 'ACTIVE', 24, 6500, 22400],
-    ['ast-014', 'dept-img', 'Point-of-Care Blood Gas Analyzer', 'Radiometer', 'ABL90 FLEX', 'SN-RAB-7021', '15-051', 'ECRI-15051', 'DIAGNOSTIC', '2020-03-10', '2020-04-01', '2023-04-01', 7, 1450000, 'ER Stat Lab', 'v2.9.8', 'CLINICALLY_BLOCKED', 81, 10200, 15800],
-    ['ast-015', 'dept-ot', 'Anaesthesia Workstation #1', 'Dräger', 'Perseus A500', 'SN-DPA-1088', '10-134', 'ECRI-10134', 'LIFE_SUPPORT', '2022-09-01', '2022-09-25', '2025-09-25', 10, 4200000, 'Modular OT-1', 'v2.0.5', 'ACTIVE', 34, 4900, 1180],
-    ['ast-016', 'dept-ot', 'Electrosurgical Unit (Diathermy)', 'Medtronic', 'Valleylab FT10', 'SN-MVF-8841', '11-490', 'ECRI-11490', 'THERAPEUTIC', '2021-11-15', '2021-12-01', '2024-12-01', 8, 980000, 'Modular OT-2', 'v4.0.1', 'ACTIVE', 29, 3150, 2100],
-    ['ast-017', 'dept-ot', 'LED Surgical Shadowless Light', 'Maquet', 'PowerLED II 700', 'SN-MPL-3092', '12-276', 'ECRI-12276', 'THERAPEUTIC', '2023-04-10', '2023-05-01', '2026-05-01', 12, 1650000, 'Modular OT-1', 'v1.2.0', 'ACTIVE', 12, 4200, 900],
-    ['ast-018', 'dept-ot', 'Laparoscopic 4K Video Tower', 'Karl Storz', 'IMAGE1 S 4U', 'SN-KSI-6199', '11-620', 'ECRI-11620', 'DIAGNOSTIC', '2022-02-01', '2022-02-20', '2025-02-20', 8, 3900000, 'Modular OT-3', 'v3.1.2', 'ACTIVE', 25, 2900, 740],
-    ['ast-019', 'dept-ot', 'High-Speed Steam Autoclave', 'Getinge', 'GSS67H', 'SN-GTG-5008', '13-740', 'ECRI-13740', 'THERAPEUTIC', '2016-08-01', '2016-09-01', '2019-09-01', 9, 4400000, 'CSSD Sterile Core', 'v2.5.4', 'ACTIVE', 72, 14800, 9600],
-    ['ast-020', 'dept-ot', 'Patient Forced-Air Warming Unit', '3M', 'Bair Hugger 775', 'SN-MBH-9914', '14-410', 'ECRI-14410', 'THERAPEUTIC', '2024-03-01', '2024-03-15', '2027-03-15', 7, 190000, 'PACU Recovery Bay 4', 'v1.1.0', 'ACTIVE', 14, 1850, 520],
-  ];
-
-  const assets: Asset[] = rawAssets.map((a) => ({
-    id: a[0],
-    hospitalId: 'hosp-01',
-    departmentId: a[1],
-    name: a[2],
-    make: a[3],
-    model: a[4],
-    serialNumber: a[5],
-    umdnsCode: a[6],
-    ecriCode: a[7],
-    criticality: a[8],
-    purchaseDate: a[9],
-    installationDate: a[10],
-    warrantyExpiry: a[11],
-    expectedLifespanYears: a[12],
-    purchaseCost: a[13],
-    currentLocation: a[14],
-    firmwareVersion: a[15],
-    status: a[16],
-    qrCodeUrl: `/assets/${a[0]}/qr`,
-    rfidTag: `RFID-${a[0].toUpperCase()}`,
-    riskScore: a[17],
-    runHours: a[18],
-    useCycles: a[19],
-    createdAt: nowIso,
-    updatedAt: nowIso,
-  }));
-
-  const capas: CapaRecord[] = [
-    {
-      id: 'capa-001',
-      workOrderId: 'wo-009',
-      rootCauseWhy1: 'Expiratory flow sensor diaphragm accumulated moisture condensation.',
-      rootCauseWhy2: 'Heated humidifier trap was overdue for cartridge replacement.',
-      rootCauseWhy3: 'Shift handover checklist missed water-trap inspection step.',
-      rootCauseWhy4: 'ICU nursing intake card lacked visual moisture alert.',
-      rootCauseWhy5: 'Standard operating protocol required automated PM cycle reminder.',
-      correctiveAction: 'Replaced heated expiratory valve assembly and updated ICU daily ventilator pre-check sheet.',
-      actionOwner: 'Rajesh Patel',
-      actionDueDate: isoOffsetDays(-3),
-      actionStatus: 'VERIFIED',
-      effectivenessCheckDue: isoOffsetDays(10),
-      effectivenessVerifiedAt: isoOffsetDays(-1),
-      effectivenessResult: 'Zero recurrence across 140 ventilator run-hours',
-      createdAt: isoOffsetDays(-8),
-      updatedAt: isoOffsetDays(-1),
-    },
-    {
-      id: 'capa-002',
-      workOrderId: 'wo-010',
-      rootCauseWhy1: 'High-pressure steam door gasket hardened after 9,500 thermal cycles.',
-      rootCauseWhy2: 'Annual gasket durometer check was deferred during CSSD expansion.',
-      rootCauseWhy3: 'CSSD thermal log did not flag cumulative cycle count threshold.',
-      rootCauseWhy4: 'PM trigger relied solely on calendar interval instead of cycle counter.',
-      rootCauseWhy5: 'Equipment lifecycle SOP lacked automated dual-trigger PM alerts.',
-      correctiveAction: 'Installed OEM silicone door seal kit and validated Bowie-Dick vacuum leak test.',
-      actionOwner: 'Ananya Sharma',
-      actionDueDate: isoOffsetDays(-2),
-      actionStatus: 'COMPLETED',
-      effectivenessCheckDue: isoOffsetDays(5),
-      effectivenessVerifiedAt: null,
-      effectivenessResult: null,
-      createdAt: isoOffsetDays(-6),
-      updatedAt: isoOffsetDays(-2),
-    },
-  ];
-
-  const workOrders: WorkOrder[] = [
-    {
-      id: 'wo-001', assetId: 'ast-002', hospitalId: 'hosp-01', type: 'CORRECTIVE', priority: 'CRITICAL', status: 'OPEN',
-      reportedBy: 'Dr. Kavita Rao', assignedTo: 'Rajesh Patel', reportedAt: isoOffsetHours(-5), acknowledgedAt: null, closedAt: null,
-      faultDescription: 'O2 proportional valve pressure drift alarm during self-test; unit isolated from ICU Bed 02.',
-      findings: null, partsUsed: null, laborHours: 0, slaDeadline: isoOffsetHours(-1), escalationLevel: 2,
-      capaRequired: true, capaId: null, vendorId: 'vend-01', signedOffBy: null, signedOffAt: null, supervisorApprovedBy: null,
-      createdAt: isoOffsetHours(-5), updatedAt: nowIso,
-    },
-    {
-      id: 'wo-002', assetId: 'ast-004', hospitalId: 'hosp-01', type: 'CORRECTIVE', priority: 'CRITICAL', status: 'IN_PROGRESS',
-      reportedBy: 'ICU Charge Nurse', assignedTo: 'Rajesh Patel', reportedAt: isoOffsetHours(-3), acknowledgedAt: isoOffsetHours(-2.5), closedAt: null,
-      faultDescription: 'Defibrillator capacitor charge cycle exceeded 8 seconds during daily crash cart check.',
-      findings: 'Testing high-voltage energy discharge board and battery pack impedance.',
-      partsUsed: JSON.stringify([{ name: 'Zoll 10.8V Li-Ion Battery Pack', qty: 1, cost: 18500 }]),
-      laborHours: 1.5, slaDeadline: isoOffsetHours(1), escalationLevel: 1,
-      capaRequired: true, capaId: null, vendorId: null, signedOffBy: null, signedOffAt: null, supervisorApprovedBy: null,
-      createdAt: isoOffsetHours(-3), updatedAt: nowIso,
-    },
-    {
-      id: 'wo-003', assetId: 'ast-014', hospitalId: 'hosp-01', type: 'CALIBRATION', priority: 'HIGH', status: 'PENDING_CAPA',
-      reportedBy: 'ER Lab Lead', assignedTo: 'Priya Iyer', reportedAt: isoOffsetDays(-2), acknowledgedAt: isoOffsetDays(-1.9), closedAt: null,
-      faultDescription: 'Blood gas pO2 channel failed 2-point linearity check (+6.2% bias above tolerance).',
-      findings: 'Electrode membrane fouled; unit clinically locked out pending CAPA sign-off.',
-      partsUsed: JSON.stringify([{ name: 'Radiometer pO2 Sensor Cassette Kit', qty: 1, cost: 14200 }]),
-      laborHours: 2.0, slaDeadline: isoOffsetDays(-1), escalationLevel: 1,
-      capaRequired: true, capaId: null, vendorId: null, signedOffBy: null, signedOffAt: null, supervisorApprovedBy: null,
-      createdAt: isoOffsetDays(-2), updatedAt: nowIso,
-    },
-    {
-      id: 'wo-004', assetId: 'ast-011', hospitalId: 'hosp-01', type: 'CORRECTIVE', priority: 'HIGH', status: 'IN_PROGRESS',
-      reportedBy: 'Dr. Arjun Deshmukh', assignedTo: 'Sneha Nair', reportedAt: isoOffsetHours(-10), acknowledgedAt: isoOffsetHours(-8), closedAt: null,
-      faultDescription: 'Phased-array cardiac probe sector dropout on lower 20 degrees of sector.',
-      findings: 'Transducer cable strain relief intermittent; vendor diagnostic active.', partsUsed: null,
-      laborHours: 2.5, slaDeadline: isoOffsetHours(14), escalationLevel: 0,
-      capaRequired: false, capaId: null, vendorId: 'vend-02', signedOffBy: null, signedOffAt: null, supervisorApprovedBy: null,
-      createdAt: isoOffsetHours(-10), updatedAt: nowIso,
-    },
-    {
-      id: 'wo-005', assetId: 'ast-008', hospitalId: 'hosp-01', type: 'PREVENTIVE', priority: 'MEDIUM', status: 'ACKNOWLEDGED',
-      reportedBy: 'BME Scheduler', assignedTo: 'Sneha Nair', reportedAt: isoOffsetDays(-1), acknowledgedAt: isoOffsetHours(-18), closedAt: null,
-      faultDescription: 'Quarterly CT gantry slip-ring cleaning, cooling oil check, and tube mAs verification.',
-      findings: null, partsUsed: null, laborHours: 0, slaDeadline: isoOffsetDays(2), escalationLevel: 0,
-      capaRequired: false, capaId: null, vendorId: 'vend-02', signedOffBy: null, signedOffAt: null, supervisorApprovedBy: null,
-      createdAt: isoOffsetDays(-1), updatedAt: nowIso,
-    },
-    {
-      id: 'wo-006', assetId: 'ast-015', hospitalId: 'hosp-01', type: 'INSPECTION', priority: 'HIGH', status: 'OPEN',
-      reportedBy: 'Dr. Meera Iyer', assignedTo: 'Rohan Kulkarni', reportedAt: isoOffsetHours(-6), acknowledgedAt: null, closedAt: null,
-      faultDescription: 'Pre-OT safety inspection: low-flow breathing circuit leak rate 65 mL/min.',
-      findings: null, partsUsed: null, laborHours: 0, slaDeadline: isoOffsetHours(6), escalationLevel: 0,
-      capaRequired: false, capaId: null, vendorId: 'vend-01', signedOffBy: null, signedOffAt: null, supervisorApprovedBy: null,
-      createdAt: isoOffsetHours(-6), updatedAt: nowIso,
-    },
-    {
-      id: 'wo-007', assetId: 'ast-006', hospitalId: 'hosp-01', type: 'CORRECTIVE', priority: 'MEDIUM', status: 'OPEN',
-      reportedBy: 'ICU Dialysis Nurse', assignedTo: 'Rajesh Patel', reportedAt: isoOffsetHours(-4), acknowledgedAt: null, closedAt: null,
-      faultDescription: 'Effluent scale drift warning on CRRT scale #2 during priming sequence.',
-      findings: null, partsUsed: null, laborHours: 0, slaDeadline: isoOffsetHours(22), escalationLevel: 0,
-      capaRequired: false, capaId: null, vendorId: null, signedOffBy: null, signedOffAt: null, supervisorApprovedBy: null,
-      createdAt: isoOffsetHours(-4), updatedAt: nowIso,
-    },
-    {
-      id: 'wo-008', assetId: 'ast-012', hospitalId: 'hosp-01', type: 'PREVENTIVE', priority: 'LOW', status: 'PENDING_CAPA',
-      reportedBy: 'Cardiology Tech', assignedTo: 'Rajesh Patel', reportedAt: isoOffsetDays(-4), acknowledgedAt: isoOffsetDays(-3.8), closedAt: null,
-      faultDescription: 'Annual electrical safety & leakage current check exceeded 95 uA chassis limit.',
-      findings: 'Replaced frayed mains hospital-grade plug; awaiting CAPA documentation.',
-      partsUsed: JSON.stringify([{ name: 'Hospital-Grade IEC C13 Power Cord', qty: 1, cost: 2400 }]),
-      laborHours: 1.0, slaDeadline: isoOffsetDays(-1), escalationLevel: 1,
-      capaRequired: true, capaId: null, vendorId: null, signedOffBy: null, signedOffAt: null, supervisorApprovedBy: null,
-      createdAt: isoOffsetDays(-4), updatedAt: nowIso,
-    },
-    {
-      id: 'wo-009', assetId: 'ast-001', hospitalId: 'hosp-01', type: 'CORRECTIVE', priority: 'CRITICAL', status: 'CLOSED',
-      reportedBy: 'Dr. Kavita Rao', assignedTo: 'Rohan Kulkarni', reportedAt: isoOffsetDays(-9), acknowledgedAt: isoOffsetDays(-8.9), closedAt: isoOffsetDays(-8.2),
-      faultDescription: 'High expiratory resistance alert during weaning mode.',
-      findings: 'Replaced expiratory valve diaphragm & recalibrated flow sensor.',
-      partsUsed: JSON.stringify([{ name: 'Dräger Expiratory Valve Diaphragm Kit', qty: 1, cost: 9800 }]),
-      laborHours: 3.5, slaDeadline: isoOffsetDays(-8.5), escalationLevel: 0,
-      capaRequired: true, capaId: 'capa-001', vendorId: 'vend-01', signedOffBy: 'Rohan Kulkarni', signedOffAt: isoOffsetDays(-8.1), supervisorApprovedBy: 'Ananya Sharma (BME Head)',
-      createdAt: isoOffsetDays(-9), updatedAt: nowIso,
-    },
-    {
-      id: 'wo-010', assetId: 'ast-019', hospitalId: 'hosp-01', type: 'CORRECTIVE', priority: 'HIGH', status: 'CLOSED',
-      reportedBy: 'CSSD Supervisor', assignedTo: 'Rajesh Patel', reportedAt: isoOffsetDays(-7), acknowledgedAt: isoOffsetDays(-6.8), closedAt: isoOffsetDays(-5.5),
-      faultDescription: 'Chamber vacuum leak test failed at -0.82 bar.',
-      findings: 'Replaced chamber door silicone gasket and verified 3 biological spore runs.',
-      partsUsed: JSON.stringify([
-        { name: 'Getinge Silicone Door Seal Gasket', qty: 1, cost: 16500 },
-        { name: 'Bowie-Dick Test Pack', qty: 3, cost: 450 },
-      ]),
-      laborHours: 4.0, slaDeadline: isoOffsetDays(-6), escalationLevel: 0,
-      capaRequired: true, capaId: 'capa-002', vendorId: null, signedOffBy: 'Rajesh Patel', signedOffAt: isoOffsetDays(-5.4), supervisorApprovedBy: 'Ananya Sharma (BME Head)',
-      createdAt: isoOffsetDays(-7), updatedAt: nowIso,
-    },
-  ];
-
-  const activities: WorkOrderActivity[] = [
-    { id: 'act-001', workOrderId: 'wo-001', action: 'CREATED', fromStatus: null, toStatus: 'OPEN', note: 'Work order logged after O2 valve pressure drift alarm.', performedBy: 'Dr. Kavita Rao', createdAt: isoOffsetHours(-5) },
-    { id: 'act-002', workOrderId: 'wo-002', action: 'CREATED', fromStatus: null, toStatus: 'OPEN', note: 'Crash cart check detected slow capacitor charge time.', performedBy: 'ICU Charge Nurse', createdAt: isoOffsetHours(-3) },
-    { id: 'act-003', workOrderId: 'wo-002', action: 'STATUS_CHANGE', fromStatus: 'OPEN', toStatus: 'ACKNOWLEDGED', note: 'Dispatched to ICU Crash Cart A.', performedBy: 'Rajesh Patel', createdAt: isoOffsetHours(-2.5) },
-    { id: 'act-004', workOrderId: 'wo-002', action: 'STATUS_CHANGE', fromStatus: 'ACKNOWLEDGED', toStatus: 'IN_PROGRESS', note: 'Impedance & discharge board diagnostics underway.', performedBy: 'Rajesh Patel', createdAt: isoOffsetHours(-2) },
-    { id: 'act-005', workOrderId: 'wo-003', action: 'CREATED', fromStatus: null, toStatus: 'OPEN', note: 'Failed pO2 calibration linearity check.', performedBy: 'ER Lab Lead', createdAt: isoOffsetDays(-2) },
-    { id: 'act-006', workOrderId: 'wo-003', action: 'STATUS_CHANGE', fromStatus: 'OPEN', toStatus: 'PENDING_CAPA', note: 'Unit clinically locked out; awaiting 5-Why CAPA sign-off.', performedBy: 'Priya Iyer', createdAt: isoOffsetDays(-1.9) },
-    { id: 'act-007', workOrderId: 'wo-005', action: 'CREATED', fromStatus: null, toStatus: 'OPEN', note: 'Quarterly CT PM schedule generated.', performedBy: 'BME Scheduler', createdAt: isoOffsetDays(-1) },
-    { id: 'act-008', workOrderId: 'wo-005', action: 'STATUS_CHANGE', fromStatus: 'OPEN', toStatus: 'ACKNOWLEDGED', note: 'Vendor engineer confirmed PM window.', performedBy: 'Sneha Nair', createdAt: isoOffsetHours(-18) },
-    { id: 'act-009', workOrderId: 'wo-009', action: 'CREATED', fromStatus: null, toStatus: 'OPEN', note: 'High expiratory resistance alert reported in ICU Bed 01.', performedBy: 'Dr. Kavita Rao', createdAt: isoOffsetDays(-9) },
-    { id: 'act-010', workOrderId: 'wo-009', action: 'STATUS_CHANGE', fromStatus: 'OPEN', toStatus: 'IN_PROGRESS', note: 'Disassembled expiratory block for valve inspection.', performedBy: 'Rohan Kulkarni', createdAt: isoOffsetDays(-8.8) },
-    { id: 'act-011', workOrderId: 'wo-009', action: 'CAPA_SAVED', fromStatus: 'IN_PROGRESS', toStatus: 'PENDING_CAPA', note: '5-Why CAPA CAPA-001 documented and linked.', performedBy: 'Rajesh Patel', createdAt: isoOffsetDays(-8.4) },
-    { id: 'act-012', workOrderId: 'wo-009', action: 'STATUS_CHANGE', fromStatus: 'PENDING_CAPA', toStatus: 'CLOSED', note: 'Verified flow sensor calibration and closed work order.', performedBy: 'Rohan Kulkarni', createdAt: isoOffsetDays(-8.2) },
-    { id: 'act-013', workOrderId: 'wo-009', action: 'SIGNED_OFF', fromStatus: 'CLOSED', toStatus: 'CLOSED', note: 'Digital BME Head clinical release sign-off recorded.', performedBy: 'Ananya Sharma (BME Head)', createdAt: isoOffsetDays(-8.1) },
-  ];
-
-  const photos: WorkOrderPhoto[] = [
-    { id: 'pho-001', workOrderId: 'wo-001', caption: 'O2 proportional valve pressure trace (+14% drift)', imageUrl: makeEvidenceSvg('O2 Valve Drift Waveform', 'WO-001 · SN-EV8-4402', 'Peak Drift: +14.2 cmH2O · Self-Test Fail', '#E11D48'), uploadedBy: 'Rajesh Patel', createdAt: isoOffsetHours(-4.5) },
-    { id: 'pho-002', workOrderId: 'wo-001', caption: 'Clinical Lockout Tag applied at ICU Bed 02', imageUrl: makeEvidenceSvg('ICU Bed 02 Isolation Tag', 'LOCKOUT · NABH FMS.8.1', 'Device Isolated · Tagged Out of Service', '#F59E0B'), uploadedBy: 'Dr. Kavita Rao', createdAt: isoOffsetHours(-4.2) },
-    { id: 'pho-003', workOrderId: 'wo-002', caption: 'Defibrillator 200J discharge waveform capture', imageUrl: makeEvidenceSvg('200J Capacitor Charge Curve', 'WO-002 · SN-ZRS-3310', 'Charge Time: 8.6s (Threshold <= 7.0s)', '#F97316'), uploadedBy: 'Rajesh Patel', createdAt: isoOffsetHours(-2.1) },
-    { id: 'pho-004', workOrderId: 'wo-009', caption: 'Post-repair expiratory flow verification pass', imageUrl: makeEvidenceSvg('Flow Sensor Post-Repair Pass', 'WO-009 · SN-EV8-4401', 'Resistance: 1.8 cmH2O/L/s · PASS', '#1D9E75'), uploadedBy: 'Rohan Kulkarni', createdAt: isoOffsetDays(-8.2) },
-  ];
-
-  const pmSchedules: PreventiveMaintenanceSchedule[] = [
-    { id: 'pm-001', assetId: 'ast-001', triggerType: 'MULTI_CONDITION', logicOperator: 'OR', intervalDays: 180, intervalHours: 2000, intervalCycles: null, thresholdValue: 45, thresholdOperator: '>', lastCompletedAt: isoOffsetDays(-175), nextDueAt: isoOffsetDays(5), standardClause: 'NABH', checklistTemplateId: 'CHK-VENT-800', assignedTo: 'Rajesh Patel', status: 'DUE_SOON', overdueBlockDays: 14, lastChecklistNotes: null },
-    { id: 'pm-002', assetId: 'ast-002', triggerType: 'CALENDAR', logicOperator: 'OR', intervalDays: 90, intervalHours: null, intervalCycles: null, thresholdValue: null, thresholdOperator: null, lastCompletedAt: isoOffsetDays(-110), nextDueAt: isoOffsetDays(-20), standardClause: 'JCI', checklistTemplateId: 'CHK-VENT-800', assignedTo: 'Rohan Kulkarni', status: 'OVERDUE', overdueBlockDays: 14, lastChecklistNotes: null },
-    { id: 'pm-003', assetId: 'ast-008', triggerType: 'USE_CYCLES', logicOperator: 'OR', intervalDays: 90, intervalHours: null, intervalCycles: 5000, thresholdValue: null, thresholdOperator: null, lastCompletedAt: isoOffsetDays(-82), nextDueAt: isoOffsetDays(8), standardClause: 'NABH', checklistTemplateId: 'CHK-CT-64', assignedTo: 'Sneha Nair', status: 'SCHEDULED', overdueBlockDays: 21, lastChecklistNotes: null },
-    { id: 'pm-004', assetId: 'ast-015', triggerType: 'MULTI_CONDITION', logicOperator: 'AND', intervalDays: 180, intervalHours: 1500, intervalCycles: 600, thresholdValue: null, thresholdOperator: null, lastCompletedAt: isoOffsetDays(-120), nextDueAt: isoOffsetDays(60), standardClause: 'TJC', checklistTemplateId: 'CHK-ANAES-500', assignedTo: 'Rohan Kulkarni', status: 'SCHEDULED', overdueBlockDays: 14, lastChecklistNotes: null },
-    { id: 'pm-005', assetId: 'ast-004', triggerType: 'CALENDAR', logicOperator: 'OR', intervalDays: 30, intervalHours: null, intervalCycles: null, thresholdValue: null, thresholdOperator: null, lastCompletedAt: isoOffsetDays(-28), nextDueAt: isoOffsetDays(2), standardClause: 'NFPA99', checklistTemplateId: 'CHK-DEFIB-ALS', assignedTo: 'Rajesh Patel', status: 'DUE_SOON', overdueBlockDays: 7, lastChecklistNotes: null },
-    { id: 'pm-006', assetId: 'ast-005', triggerType: 'RUN_HOURS', logicOperator: 'OR', intervalDays: 90, intervalHours: 2000, intervalCycles: null, thresholdValue: null, thresholdOperator: null, lastCompletedAt: isoOffsetDays(-91), nextDueAt: isoOffsetDays(-1), standardClause: 'NABH', checklistTemplateId: 'CHK-STD-GEN', assignedTo: 'Rajesh Patel', status: 'OVERDUE', overdueBlockDays: 14, lastChecklistNotes: null },
-    { id: 'pm-007', assetId: 'ast-007', triggerType: 'CALENDAR', logicOperator: 'OR', intervalDays: 180, intervalHours: null, intervalCycles: null, thresholdValue: null, thresholdOperator: null, lastCompletedAt: isoOffsetDays(-164), nextDueAt: isoOffsetDays(16), standardClause: 'JCI', checklistTemplateId: 'CHK-STD-GEN', assignedTo: 'Sneha Nair', status: 'SCHEDULED', overdueBlockDays: 14, lastChecklistNotes: null },
-    { id: 'pm-008', assetId: 'ast-019', triggerType: 'USE_CYCLES', logicOperator: 'OR', intervalDays: 90, intervalHours: null, intervalCycles: 1000, thresholdValue: null, thresholdOperator: null, lastCompletedAt: isoOffsetDays(-68), nextDueAt: isoOffsetDays(22), standardClause: 'CDSCO', checklistTemplateId: 'CHK-STD-GEN', assignedTo: 'Rajesh Patel', status: 'SCHEDULED', overdueBlockDays: 14, lastChecklistNotes: null },
-  ];
-
-  const calibrations: Calibration[] = [
-    { id: 'cal-001', assetId: 'ast-001', protocolId: 'PROTO-VENT-FLOW', performedBy: 'Priya Iyer (NABL)', performedAt: isoOffsetDays(-120), nextDueAt: isoOffsetDays(245), preReading: 500.0, postReading: 501.2, toleranceMin: 485.0, toleranceMax: 515.0, unit: 'mL', result: 'PASS', referenceStandard: 'Fluke Biomedical VT900A Gas Flow Analyzer', certificateUrl: '/api/v1/calibrations/cal-001/certificate-doc', externalLabId: 'lab-nabl-01', externalLabName: 'MedMetro NABL Calibration Labs', labAccreditationNo: 'CC-2948-NABL', labCertificateNo: 'NABL-2026-0814', certificateFileName: 'cal-001-vent-flow.pdf', isClinicallyBlocked: false, blockedAt: null, unblockedAt: null },
-    { id: 'cal-002', assetId: 'ast-014', protocolId: 'PROTO-BGA-PO2', performedBy: 'Priya Iyer (NABL)', performedAt: isoOffsetDays(-2), nextDueAt: isoOffsetDays(180), preReading: 106.4, postReading: 106.2, toleranceMin: 95.0, toleranceMax: 105.0, unit: 'mmHg', result: 'FAIL', referenceStandard: 'NIST SRM 186g Gas Reference Standard', certificateUrl: '/api/v1/calibrations/cal-002/certificate-doc', externalLabId: 'lab-nabl-01', externalLabName: 'MedMetro NABL Calibration Labs', labAccreditationNo: 'CC-2948-NABL', labCertificateNo: 'NABL-2026-1192', certificateFileName: 'cal-002-bga-po2-fail.pdf', isClinicallyBlocked: true, blockedAt: isoOffsetDays(-2), unblockedAt: null },
-    { id: 'cal-003', assetId: 'ast-003', protocolId: 'PROTO-NIBP-SIM', performedBy: 'Rajesh Patel', performedAt: isoOffsetDays(-355), nextDueAt: isoOffsetDays(10), preReading: 120.0, postReading: 120.5, toleranceMin: 117.0, toleranceMax: 123.0, unit: 'mmHg', result: 'PASS', referenceStandard: 'Fluke ProSim 8 Vital Signs Simulator', certificateUrl: '/api/v1/calibrations/cal-003/certificate-doc', externalLabId: null, externalLabName: null, labAccreditationNo: null, labCertificateNo: null, certificateFileName: 'cal-003-nibp-cert.pdf', isClinicallyBlocked: false, blockedAt: null, unblockedAt: null },
-    { id: 'cal-004', assetId: 'ast-005', protocolId: 'PROTO-INF-RATE', performedBy: 'Priya Iyer (NABL)', performedAt: isoOffsetDays(-359), nextDueAt: isoOffsetDays(6), preReading: 100.0, postReading: 100.4, toleranceMin: 98.0, toleranceMax: 102.0, unit: 'mL/hr', result: 'PASS', referenceStandard: 'Fluke IDA-5 Infusion Device Analyzer', certificateUrl: '/api/v1/calibrations/cal-004/certificate-doc', externalLabId: 'lab-nabl-01', externalLabName: 'MedMetro NABL Calibration Labs', labAccreditationNo: 'CC-2948-NABL', labCertificateNo: 'NABL-2025-4410', certificateFileName: 'cal-004-infusion-cert.pdf', isClinicallyBlocked: false, blockedAt: null, unblockedAt: null },
-  ];
-
-  const contracts: Contract[] = [
-    {
-      id: 'ctr-001',
-      vendorId: 'vend-01',
-      hospitalId: 'hosp-01',
-      contractType: 'CMC',
-      startDate: '2025-12-15T00:00:00.000Z',
-      endDate: isoOffsetDays(24),
-      responseTimeHours: 4,
-      visitFrequency: 'Quarterly Preventive + Unlimited Breakdown',
-      coveredAssetIds: ['ast-001', 'ast-002', 'ast-015'],
-      contractValue: 1450000,
-      paymentTerms: 'Quarterly in arrears',
-      status: 'EXPIRING',
-      renewalReminderSentAt: isoOffsetDays(-6),
-      visitLog: [
-        { date: '2026-09-14', engineer: 'Rohan Kulkarni', notes: 'Q3 ventilator PM & O2 cell replacement completed' },
-        { date: '2026-11-23', engineer: 'Rohan Kulkarni', notes: 'Emergency valve inspection on Evita V800 #1' },
-      ],
-    },
-    {
-      id: 'ctr-002',
-      vendorId: 'vend-02',
-      hospitalId: 'hosp-01',
-      contractType: 'AMC',
-      startDate: '2026-03-01T00:00:00.000Z',
-      endDate: isoOffsetDays(240),
-      responseTimeHours: 6,
-      visitFrequency: 'Bi-Annual Comprehensive Inspection',
-      coveredAssetIds: ['ast-007', 'ast-008', 'ast-011', 'ast-012'],
-      contractValue: 3680000,
-      paymentTerms: 'Annual advance 50% / 50% mid-term',
-      status: 'ACTIVE',
-      renewalReminderSentAt: null,
-      visitLog: [
-        { date: '2026-08-20', engineer: 'Sneha Nair', notes: 'Revolution EVO CT tube heat exchanger service' },
-      ],
-    },
-  ];
-
-  const complianceRecords: ComplianceRecord[] = [
-    { id: 'comp-001', hospitalId: 'hosp-01', standard: 'NABH', clauseId: '3.7', clauseName: 'Medical Equipment PM', requiredEvidence: 'PM records last 12 months', evidenceLinked: '15 of 20 linked', gapSummary: '2 overdue schedules (Ventilator #2 & Syringe Pump #1)', status: 'PENDING', evidenceWorkOrderIds: ['wo-001', 'wo-005'], evidenceCalibrationIds: [], lastCheckedAt: nowIso },
-    { id: 'comp-002', hospitalId: 'hosp-01', standard: 'NABH', clauseId: '3.8', clauseName: 'Calibration Traceability', requiredEvidence: 'Calibration certs', evidenceLinked: '2 devices blocked', gapSummary: 'ast-014 pO2 linearity fail & ast-002 lockout active', status: 'GAP', evidenceWorkOrderIds: ['wo-003'], evidenceCalibrationIds: ['cal-002'], lastCheckedAt: nowIso },
-    { id: 'comp-003', hospitalId: 'hosp-01', standard: 'NABH', clauseId: 'FMS.4.a', clauseName: 'Life-support equipment inventory & risk scoring', requiredEvidence: 'UMDNS/ECRI risk scores & closed WOs', evidenceLinked: '20 of 20 scored', gapSummary: 'None — 100% life-support fleet scored', status: 'COMPLIANT', evidenceWorkOrderIds: ['wo-009'], evidenceCalibrationIds: ['cal-001'], lastCheckedAt: nowIso },
-    { id: 'comp-004', hospitalId: 'hosp-01', standard: 'JCI', clauseId: 'FMS.4', clauseName: 'Life Safety Maintenance', requiredEvidence: 'Life support PM evidence', evidenceLinked: 'All linked', gapSummary: 'None — inspection & PM cadence verified', status: 'COMPLIANT', evidenceWorkOrderIds: ['wo-005', 'wo-009'], evidenceCalibrationIds: ['cal-001'], lastCheckedAt: nowIso },
-    { id: 'comp-005', hospitalId: 'hosp-01', standard: 'JCI', clauseId: 'FMS.8.1', clauseName: 'Clinical lockout of failed or overdue calibration equipment', requiredEvidence: 'Automated lockout tagout & BME Head alerts', evidenceLinked: 'All linked', gapSummary: 'None — automated lockout verified on ast-014 & ast-002', status: 'COMPLIANT', evidenceWorkOrderIds: ['wo-003'], evidenceCalibrationIds: ['cal-002'], lastCheckedAt: nowIso },
-    { id: 'comp-006', hospitalId: 'hosp-01', standard: 'TJC', clauseId: 'EC.02.04.03', clauseName: 'High-risk life-support 100% completion rate verification', requiredEvidence: '100% high-risk PM sign-offs & 200J check', evidenceLinked: '14 of 16 verified', gapSummary: 'Defibrillator WO-002 CAPA & repair awaiting closure', status: 'PENDING', evidenceWorkOrderIds: ['wo-002'], evidenceCalibrationIds: ['cal-003'], lastCheckedAt: nowIso },
-    { id: 'comp-007', hospitalId: 'hosp-01', standard: 'CDSCO', clauseId: 'MDR 2017', clauseName: 'Device Register', requiredEvidence: 'UMDNS/ECRI reg.', evidenceLinked: '20 devices', gapSummary: 'None — 20 active devices registered with UMDNS/ECRI', status: 'COMPLIANT', evidenceWorkOrderIds: ['wo-009', 'wo-010'], evidenceCalibrationIds: [], lastCheckedAt: nowIso },
-    { id: 'comp-008', hospitalId: 'hosp-01', standard: 'CDSCO', clauseId: 'MD-Rule-41', clauseName: 'Electrical safety & leakage current verification', requiredEvidence: 'IEC 60601 leakage current test logs (<100 uA)', evidenceLinked: '18 of 20 verified', gapSummary: 'ECG Cart WO-008 CAPA closure pending final sign-off', status: 'PENDING', evidenceWorkOrderIds: ['wo-008'], evidenceCalibrationIds: [], lastCheckedAt: nowIso },
-  ];
-
-  const notifications: NotificationItem[] = [
-    { id: 'notif-001', title: 'SLA Breached — Level 2 Escalation', message: 'WO-001 (ICU Mechanical Ventilator #2) exceeded SLA window by 1h. Escalated to BME Head.', severity: 'CRITICAL', channel: 'IN_APP', targetRole: 'ALL', entityType: 'work_order', entityId: 'wo-001', read: false, createdAt: isoOffsetHours(-1) },
-    { id: 'notif-002', title: 'Clinical Lockout Triggered', message: 'Point-of-Care Blood Gas Analyzer (SN-RAB-7021) failed pO2 calibration and has been clinically blocked.', severity: 'CRITICAL', channel: 'WHATSAPP', targetRole: 'ALL', entityType: 'calibration', entityId: 'cal-002', read: false, createdAt: isoOffsetDays(-2) },
-    { id: 'notif-003', title: 'PM Due in 5 Days', message: 'ICU Mechanical Ventilator #1 multi-condition PM is due in 5 days.', severity: 'WARNING', channel: 'EMAIL', targetRole: 'ALL', entityType: 'pm', entityId: 'pm-001', read: false, createdAt: isoOffsetHours(-4) },
-    { id: 'notif-004', title: 'Contract Expiring in 24 Days', message: 'Dräger MedTech CMC (CTR-001) expires in 24 days. Renewal workflow pending.', severity: 'WARNING', channel: 'EMAIL', targetRole: 'BME_HEAD', entityType: 'contract', entityId: 'ctr-001', read: false, createdAt: isoOffsetDays(-1) },
-    { id: 'notif-005', title: 'Calibration Due in 10 Days', message: 'Multiparameter Patient Monitor #1 calibration due in 10 days.', severity: 'INFO', channel: 'PUSH', targetRole: 'ALL', entityType: 'calibration', entityId: 'cal-003', read: true, createdAt: isoOffsetDays(-1) },
-  ];
-
-  const scheduledReports: ScheduledReport[] = [
-    { id: 'rep-001', name: 'Monthly NABH Biomedical Compliance & MTTR Executive Summary', module: 'COMPLIANCE_AUDIT', frequency: 'MONTHLY', recipients: 'bme.head@sunmedx.org, admin.exec@sunmedx.org', format: 'PDF', lastRunAt: isoOffsetDays(-15), createdAt: isoOffsetDays(-45) },
-    { id: 'rep-002', name: 'Weekly Vendor SLA & Open Critical Work Orders Digest', module: 'VENDOR_SLA', frequency: 'WEEKLY', recipients: 'bme.head@sunmedx.org', format: 'CSV', lastRunAt: isoOffsetDays(-3), createdAt: isoOffsetDays(-30) },
-  ];
-
-  const defaultPlans: SubscriptionPlan[] = [
-    {
-      id: 'plan-starter',
-      code: 'STARTER',
-      name: 'Clinical Starter',
-      monthlyPriceInr: 14900,
-      monthlyPriceUsd: 199,
-      maxAssets: 150,
-      maxUsers: 10,
-      whiteLabelEnabled: false,
-      features: ['Asset & UMDNS Registry', 'Corrective Work Orders', 'Basic PM Calendar'],
-      active: true,
-    },
-    {
-      id: 'plan-pro',
-      code: 'PRO',
-      name: 'Biomedical Pro',
-      monthlyPriceInr: 34900,
-      monthlyPriceUsd: 449,
-      maxAssets: 750,
-      maxUsers: 40,
-      whiteLabelEnabled: false,
-      features: ['5-Why CAPA Enforcement', 'Calibration Clinical Lockout', 'NABH & JCI Compliance Binder'],
-      active: true,
-    },
-    {
-      id: 'plan-enterprise',
-      code: 'ENTERPRISE',
-      name: 'Enterprise Network',
-      monthlyPriceInr: 69900,
-      monthlyPriceUsd: 899,
-      maxAssets: 3000,
-      maxUsers: 150,
-      whiteLabelEnabled: true,
-      features: ['Multi-Hospital Fleet', 'AMC/CMC Vendor Portal', 'Custom Domain + RBAC Policies', 'HL7 / REST API Access'],
-      active: true,
-    },
-    {
-      id: 'plan-whitelabel',
-      code: 'WHITELABEL',
-      name: 'White-Label Partner',
-      monthlyPriceInr: 119000,
-      monthlyPriceUsd: 1499,
-      maxAssets: 10000,
-      maxUsers: 500,
-      whiteLabelEnabled: true,
-      features: ['Full Brand & Logo Override', 'Custom Colors & Domain', 'Dedicated RBAC & SLA Engine', 'Priority Support'],
-      active: true,
-    },
-  ];
-
-  const defaultClients: SaasClient[] = [
-    {
-      id: 'client-flagship',
-      hospitalId: 'hosp-01',
-      name: 'SunMedX Flagship Medical Center',
-      slug: 'sunmedx-flagship',
-      customDomain: 'cmms.sunmedx.org',
-      brandName: 'SunMedX Flagship CMMS',
-      brandSubtitle: 'Biomedical Engineering Control',
-      logoUrl: '',
-      primaryColor: '#211D70',
-      accentColor: '#D9232E',
-      status: 'ACTIVE',
-      planId: 'plan-whitelabel',
-      planName: 'White-Label Partner',
-      maxAssets: 2500,
-      maxUsers: 120,
-      enabledModules: ['ASSETS', 'WORK_ORDERS', 'PM', 'CALIBRATION', 'CONTRACTS', 'COMPLIANCE', 'API_DOCS'],
-      allowedRoles: ['BME_HEAD', 'BME_TECHNICIAN', 'HOSPITAL_ADMIN', 'VENDOR', 'CALIBRATION_LAB'],
-      convertedFromLeadId: '',
-      billingEmail: 'finance@sunmedx.org',
-      renewalDate: isoOffsetDays(26),
-      createdAt: isoOffsetDays(-60),
-      updatedAt: nowIso,
-    },
-  ];
-
-  const defaultGatewayConfig: PaymentGatewayConfig = {
-    activeProvider: 'BOTH',
-    mode: 'TEST',
-    defaultCurrency: 'INR',
-    razorpayEnabled: true,
-    stripeEnabled: true,
-    razorpayUpiEnabled: true,
-    razorpayConfigured: false,
-    stripeConfigured: false,
-    razorpayPublishableId: '',
-    stripePublishableKey: '',
-    updatedAt: nowIso,
-  };
-
-  const defaultInvoices: SaasInvoice[] = [
-    {
-      id: 'inv-1001',
-      clientId: 'client-flagship',
-      clientName: 'SunMedX Flagship Medical Center',
-      planId: 'plan-whitelabel',
-      planName: 'White-Label Partner',
-      gateway: 'RAZORPAY',
-      amount: 119000,
-      currency: 'INR',
-      status: 'PAID',
-      gatewayOrderId: 'order_rzp_seed_1001',
-      checkoutUrl: '',
-      paidAt: isoOffsetDays(-4),
-      createdAt: isoOffsetDays(-4),
-    },
+    { id: 'usr-super', email: 'admin@sunmedx.org', name: 'Workspace Super Admin', role: 'SUPER_ADMIN', departmentId: null, vendorId: null, passwordHash: '', active: true, createdAt: seed.nowIso },
+    { id: 'usr-head', email: 'bme.head@sunmedx.org', name: 'Ananya Sharma (BME Head)', role: 'BME_HEAD', departmentId: null, vendorId: null, passwordHash: '', active: true, createdAt: seed.nowIso },
+    { id: 'usr-tech', email: 'tech@sunmedx.org', name: 'Rajesh Patel (Sr. BME Tech)', role: 'BME_TECHNICIAN', departmentId: 'dept-icu', vendorId: null, passwordHash: '', active: true, createdAt: seed.nowIso },
+    { id: 'usr-admin', email: 'admin.exec@sunmedx.org', name: 'Dr. Suresh Menon (Medical Dir.)', role: 'HOSPITAL_ADMIN', departmentId: null, vendorId: null, passwordHash: '', active: true, createdAt: seed.nowIso },
+    { id: 'usr-vendor', email: 'service@draeger-amc.com', name: 'Rohan Kulkarni (Dräger AMC)', role: 'VENDOR', departmentId: null, vendorId: 'vend-01', passwordHash: '', active: true, createdAt: seed.nowIso },
+    { id: 'usr-lab', email: 'lab@nabl-cal.org', name: 'Priya Iyer (NABL Calibration Lab)', role: 'CALIBRATION_LAB', departmentId: null, vendorId: null, passwordHash: '', active: true, createdAt: seed.nowIso },
   ];
 
   return {
     version: 1,
     workspaceClaimed: false,
-    hospital,
-    departments,
-    vendors,
+    hospital: seed.hospital,
+    departments: seed.departments,
+    vendors: seed.vendors,
     users,
-    assets,
-    capas,
-    workOrders,
-    activities,
-    photos,
-    pmSchedules,
+    assets: seed.assets,
+    capas: seed.capas,
+    workOrders: seed.workOrders,
+    activities: seed.activities,
+    photos: seed.photos,
+    pmSchedules: seed.pmSchedules,
     pmExecutions: [],
-    calibrations,
-    contracts,
-    complianceRecords,
-    notifications,
-    scheduledReports,
+    calibrations: seed.calibrations,
+    contracts: seed.contracts,
+    complianceRecords: seed.complianceRecords,
+    notifications: seed.notifications,
+    scheduledReports: seed.scheduledReports,
     demoRequests: [],
     demoRequestNotes: [],
-    subscriptionPlans: defaultPlans,
-    saasClients: defaultClients,
-    paymentGatewayConfig: defaultGatewayConfig,
-    saasInvoices: defaultInvoices,
-    ...createSeedCallLogsAndActivities(),
+    subscriptionPlans: seed.subscriptionPlans,
+    saasClients: seed.saasClients,
+    paymentGatewayConfig: seed.paymentGatewayConfig,
+    saasInvoices: seed.saasInvoices,
+    callLogs: seed.callLogs,
+    callLogActivities: seed.callLogActivities,
+    demoLastResetIstDate: getIstDateKey(),
+    loginAttempts: {},
   };
 }
 
-function createSeedCallLogsAndActivities(): {
-  callLogs: CallLog[];
-  callLogActivities: CallLogActivity[];
-} {
-  const liveNow = Date.now();
-  const relMinutes = (mins: number) => new Date(liveNow + mins * 60_000).toISOString();
-  const relHours = (hrs: number) => new Date(liveNow + hrs * 3_600_000).toISOString();
-  const relDays = (days: number) => new Date(liveNow + days * 86_400_000).toISOString();
+function purgeExpiredDemoUsersOnStore(store: StaticStore, nowMs: number = Date.now()): boolean {
+  const before = store.users.length;
+  store.users = store.users.filter((u) => {
+    if (!u.isDemo) return true;
+    if (!u.expiresAt) return true;
+    return new Date(u.expiresAt).getTime() > nowMs;
+  });
+  return store.users.length !== before;
+}
 
-  const callLogs: CallLog[] = [
-    {
-      id: 'CL-0001',
-      receivedAt: relMinutes(-330),
-      loggedBy: 'Rajesh Patel (Sr. BME Tech)',
-      callerName: 'Dr. Kavita Rao',
-      callerDepartment: 'ICU',
-      callerPhone: '+91 98201 44102',
-      channel: 'Phone',
-      assetId: 'ast-002',
-      assetFreeText: null,
-      complaintCategory: 'Safety Concern',
-      complaintDescription:
-        'O2 proportional valve pressure drift alarm during pre-use ventilation check; patient shifted to backup unit.',
-      priority: 'Critical',
-      status: 'New',
-      acknowledgedAt: null,
-      acknowledgedBy: null,
-      linkedWorkOrderId: null,
-      resolutionNote: null,
-      closedAt: null,
-      escalationLevel: 1,
-      createdAt: relMinutes(-330),
-      updatedAt: relMinutes(-330),
-    },
-    {
-      id: 'CL-0002',
-      receivedAt: relMinutes(-42),
-      loggedBy: 'Ananya Sharma (BME Head)',
-      callerName: 'Nurse Rekha Menon',
-      callerDepartment: 'ICU',
-      callerPhone: '+91 98204 77810',
-      channel: 'WhatsApp',
-      assetId: 'ast-004',
-      assetFreeText: null,
-      complaintCategory: 'Alarm/Error',
-      complaintDescription:
-        'Crash cart biphasic defibrillator reports slow capacitor charge warning (>8s) on morning 30J test.',
-      priority: 'Critical',
-      status: 'New',
-      acknowledgedAt: null,
-      acknowledgedBy: null,
-      linkedWorkOrderId: null,
-      resolutionNote: null,
-      closedAt: null,
-      escalationLevel: 0,
-      createdAt: relMinutes(-42),
-      updatedAt: relMinutes(-42),
-    },
-    {
-      id: 'CL-0003',
-      receivedAt: relDays(-9),
-      loggedBy: 'Rajesh Patel (Sr. BME Tech)',
-      callerName: 'Dr. Kavita Rao',
-      callerDepartment: 'ICU',
-      callerPhone: '+91 98201 44102',
-      channel: 'Phone',
-      assetId: 'ast-001',
-      assetFreeText: null,
-      complaintCategory: 'Breakdown',
-      complaintDescription:
-        'High expiratory resistance alert triggered during weaning trial at ICU Bed 01.',
-      priority: 'Critical',
-      status: 'Converted to WO',
-      acknowledgedAt: new Date(new Date(relDays(-9)).getTime() + 12 * 60_000).toISOString(),
-      acknowledgedBy: 'Rajesh Patel (Sr. BME Tech)',
-      linkedWorkOrderId: 'wo-009',
-      resolutionNote: 'Converted to corrective WO-009; expiratory diaphragm replaced and verified.',
-      closedAt: null,
-      escalationLevel: 0,
-      createdAt: relDays(-9),
-      updatedAt: relDays(-8),
-    },
-    {
-      id: 'CL-0004',
-      receivedAt: relMinutes(-110),
-      loggedBy: 'Ananya Sharma (BME Head)',
-      callerName: 'Sr. Nurse Priya Nair',
-      callerDepartment: 'ICU',
-      callerPhone: '+91 98205 12990',
-      channel: 'QR Scan',
-      assetId: 'ast-001',
-      assetFreeText: null,
-      complaintCategory: 'Alarm/Error',
-      complaintDescription:
-        'Intermittent proximal flow sensor occlusion alert during nebulization cycle.',
-      priority: 'High',
-      status: 'Acknowledged',
-      acknowledgedAt: relMinutes(-92),
-      acknowledgedBy: 'Rajesh Patel (Sr. BME Tech)',
-      linkedWorkOrderId: null,
-      resolutionNote: null,
-      closedAt: null,
-      escalationLevel: 0,
-      createdAt: relMinutes(-110),
-      updatedAt: relMinutes(-92),
-    },
-    {
-      id: 'CL-0005',
-      receivedAt: relDays(-24),
-      loggedBy: 'Rajesh Patel (Sr. BME Tech)',
-      callerName: 'Dr. Sameer Kulkarni',
-      callerDepartment: 'ICU',
-      callerPhone: '+91 98208 33140',
-      channel: 'Walk-in',
-      assetId: 'ast-001',
-      assetFreeText: null,
-      complaintCategory: 'Performance Issue',
-      complaintDescription:
-        'Inspiratory tidal volume reading fluctuating +/- 8% compared to clinical monitor spirometry.',
-      priority: 'High',
-      status: 'Closed',
-      acknowledgedAt: new Date(new Date(relDays(-24)).getTime() + 18 * 60_000).toISOString(),
-      acknowledgedBy: 'Rajesh Patel (Sr. BME Tech)',
-      linkedWorkOrderId: null,
-      resolutionNote:
-        'Flow sensor water trap drained and zero-calibrated at bedside; verified 500mL within +/-2%.',
-      closedAt: new Date(new Date(relDays(-24)).getTime() + 55 * 60_000).toISOString(),
-      escalationLevel: 0,
-      createdAt: relDays(-24),
-      updatedAt: new Date(new Date(relDays(-24)).getTime() + 55 * 60_000).toISOString(),
-    },
-    {
-      id: 'CL-0006',
-      receivedAt: relMinutes(-380),
-      loggedBy: 'Ananya Sharma (BME Head)',
-      callerName: 'Dr. Meera Iyer',
-      callerDepartment: 'OT',
-      callerPhone: '+91 98203 90011',
-      channel: 'Email',
-      assetId: 'ast-015',
-      assetFreeText: null,
-      complaintCategory: 'Safety Concern',
-      complaintDescription:
-        'Pre-OT leak check detected 65 mL/min fresh-gas circuit leak in Modular OT-1 before morning list.',
-      priority: 'High',
-      status: 'Converted to WO',
-      acknowledgedAt: relMinutes(-365),
-      acknowledgedBy: 'Ananya Sharma (BME Head)',
-      linkedWorkOrderId: 'wo-006',
-      resolutionNote: 'Escalated to inspection WO-006 with Dräger AMC engineer.',
-      closedAt: null,
-      escalationLevel: 0,
-      createdAt: relMinutes(-380),
-      updatedAt: relMinutes(-360),
-    },
-    {
-      id: 'CL-0007',
-      receivedAt: relHours(-10),
-      loggedBy: 'Rajesh Patel (Sr. BME Tech)',
-      callerName: 'Dr. Arjun Deshmukh',
-      callerDepartment: 'Radiology',
-      callerPhone: '+91 98207 51204',
-      channel: 'Phone',
-      assetId: 'ast-011',
-      assetFreeText: null,
-      complaintCategory: 'Performance Issue',
-      complaintDescription:
-        'Phased-array cardiac probe showing 20-degree sector dropout during cardiology echo clinic.',
-      priority: 'High',
-      status: 'Converted to WO',
-      acknowledgedAt: relMinutes(-585),
-      acknowledgedBy: 'Rajesh Patel (Sr. BME Tech)',
-      linkedWorkOrderId: 'wo-004',
-      resolutionNote: 'Converted to WO-004 for transducer strain-relief repair with GE Precision Care.',
-      closedAt: null,
-      escalationLevel: 0,
-      createdAt: relHours(-10),
-      updatedAt: relHours(-8),
-    },
-    {
-      id: 'CL-0008',
-      receivedAt: relHours(-26),
-      loggedBy: 'Rajesh Patel (Sr. BME Tech)',
-      callerName: 'ER Lab Lead Vikas Joshi',
-      callerDepartment: 'ER',
-      callerPhone: '+91 98206 44321',
-      channel: 'Walk-in',
-      assetId: 'ast-014',
-      assetFreeText: null,
-      complaintCategory: 'Consumable/Accessory',
-      complaintDescription:
-        'ER blood gas analyzer paper thermal printer jammed during shift change; requested thermal roll & cleaning.',
-      priority: 'Medium',
-      status: 'Resolved at Call',
-      acknowledgedAt: relMinutes(-1550),
-      acknowledgedBy: 'Rajesh Patel (Sr. BME Tech)',
-      linkedWorkOrderId: null,
-      resolutionNote: 'Cleared paper feed roller debris and loaded fresh thermal roll; test slip verified.',
-      closedAt: relMinutes(-1535),
-      escalationLevel: 0,
-      createdAt: relHours(-26),
-      updatedAt: relMinutes(-1535),
-    },
-    {
-      id: 'CL-0009',
-      receivedAt: relMinutes(-210),
-      loggedBy: 'Ananya Sharma (BME Head)',
-      callerName: 'Nurse Sunita Verma',
-      callerDepartment: 'NICU',
-      callerPhone: '+91 98209 61882',
-      channel: 'WhatsApp',
-      assetId: 'ast-007',
-      assetFreeText: null,
-      complaintCategory: 'Request for Service',
-      complaintDescription:
-        'Skin temperature probe adhesive sensor replacement requested for Giraffe Omnibed at Step-Down 2.',
-      priority: 'Low',
-      status: 'Resolved at Call',
-      acknowledgedAt: relMinutes(-198),
-      acknowledgedBy: 'Rajesh Patel (Sr. BME Tech)',
-      linkedWorkOrderId: null,
-      resolutionNote:
-        'Supplied sealed OEM reusable skin probe and verified 36.5°C reference reading with NICU charge nurse.',
-      closedAt: relMinutes(-180),
-      escalationLevel: 0,
-      createdAt: relMinutes(-210),
-      updatedAt: relMinutes(-180),
-    },
-    {
-      id: 'CL-0010',
-      receivedAt: relDays(-3),
-      loggedBy: 'Ananya Sharma (BME Head)',
-      callerName: 'Tech Imran Khan',
-      callerDepartment: 'Radiology',
-      callerPhone: '+91 98202 11904',
-      channel: 'Email',
-      assetId: 'ast-008',
-      assetFreeText: null,
-      complaintCategory: 'Performance Issue',
-      complaintDescription:
-        'CT gantry table longitudinal laser alignment drift of ~1.5mm noted during phantom QA check.',
-      priority: 'Medium',
-      status: 'Acknowledged',
-      acknowledgedAt: new Date(new Date(relDays(-3)).getTime() + 28 * 60_000).toISOString(),
-      acknowledgedBy: 'Ananya Sharma (BME Head)',
-      linkedWorkOrderId: null,
-      resolutionNote: null,
-      closedAt: null,
-      escalationLevel: 0,
-      createdAt: relDays(-3),
-      updatedAt: new Date(new Date(relDays(-3)).getTime() + 28 * 60_000).toISOString(),
-    },
-    {
-      id: 'CL-0011',
-      receivedAt: relDays(-14),
-      loggedBy: 'Rajesh Patel (Sr. BME Tech)',
-      callerName: 'OT Scrub Lead Asha Rao',
-      callerDepartment: 'OT',
-      callerPhone: '+91 98203 74220',
-      channel: 'QR Scan',
-      assetId: 'ast-016',
-      assetFreeText: null,
-      complaintCategory: 'Alarm/Error',
-      complaintDescription:
-        'Return electrode REM impedance alert triggered when using disposable dispersive pad in Modular OT-2.',
-      priority: 'Medium',
-      status: 'Closed',
-      acknowledgedAt: new Date(new Date(relDays(-14)).getTime() + 15 * 60_000).toISOString(),
-      acknowledgedBy: 'Rajesh Patel (Sr. BME Tech)',
-      linkedWorkOrderId: null,
-      resolutionNote:
-        'Inspected patient return cable pin continuity and replaced faulty disposable pad lot; unit passed self-test.',
-      closedAt: new Date(new Date(relDays(-14)).getTime() + 45 * 60_000).toISOString(),
-      escalationLevel: 0,
-      createdAt: relDays(-14),
-      updatedAt: new Date(new Date(relDays(-14)).getTime() + 45 * 60_000).toISOString(),
-    },
-    {
-      id: 'CL-0012',
-      receivedAt: relDays(-45),
-      loggedBy: 'Rajesh Patel (Sr. BME Tech)',
-      callerName: 'Dr. Kavita Rao',
-      callerDepartment: 'ICU',
-      callerPhone: '+91 98201 44102',
-      channel: 'WhatsApp',
-      assetId: 'ast-001',
-      assetFreeText: null,
-      complaintCategory: 'Alarm/Error',
-      complaintDescription:
-        'Repeated O2 sensor calibration prompt after overnight humidifier run at ICU Bed 01.',
-      priority: 'High',
-      status: 'Closed',
-      acknowledgedAt: new Date(new Date(relDays(-45)).getTime() + 20 * 60_000).toISOString(),
-      acknowledgedBy: 'Rajesh Patel (Sr. BME Tech)',
-      linkedWorkOrderId: null,
-      resolutionNote: 'Performed 21%/100% O2 cell calibration and checked paramagnetic sensor zero offset.',
-      closedAt: new Date(new Date(relDays(-45)).getTime() + 65 * 60_000).toISOString(),
-      escalationLevel: 0,
-      createdAt: relDays(-45),
-      updatedAt: new Date(new Date(relDays(-45)).getTime() + 65 * 60_000).toISOString(),
-    },
-  ];
+function ensureDailyDemoResetOnStaticStore(store: StaticStore, nowMs: number = Date.now()): boolean {
+  let mutated = purgeExpiredDemoUsersOnStore(store, nowMs);
+  const todayIst = getIstDateKey(nowMs);
+  const openWos = store.workOrders.filter((w) => w.status !== 'CLOSED');
+  const hasSkewedPrioritySeed =
+    openWos.length === 8 &&
+    openWos.filter((w) => w.priority === 'LOW').length === 6 &&
+    openWos.filter((w) => w.priority === 'HIGH').length === 0 &&
+    openWos.filter((w) => w.priority === 'MEDIUM').length === 0;
 
-  const callLogActivities: CallLogActivity[] = [
-    { id: 'clact-001', callLogId: 'CL-0001', action: 'LOGGED', fromStatus: null, toStatus: 'New', note: 'Critical breakdown call logged via Phone from ICU (Dr. Kavita Rao).', performedBy: 'Rajesh Patel (Sr. BME Tech)', createdAt: relMinutes(-330) },
-    { id: 'clact-002', callLogId: 'CL-0002', action: 'LOGGED', fromStatus: null, toStatus: 'New', note: 'Critical alarm report logged via WhatsApp from ICU (Nurse Rekha Menon).', performedBy: 'Ananya Sharma (BME Head)', createdAt: relMinutes(-42) },
-    { id: 'clact-003', callLogId: 'CL-0003', action: 'LOGGED', fromStatus: null, toStatus: 'New', note: 'Ventilator high expiratory resistance call logged.', performedBy: 'Rajesh Patel (Sr. BME Tech)', createdAt: relDays(-9) },
-    { id: 'clact-004', callLogId: 'CL-0003', action: 'ACKNOWLEDGED', fromStatus: 'New', toStatus: 'Acknowledged', note: 'Dispatched to ICU Bed 01 within 12 minutes.', performedBy: 'Rajesh Patel (Sr. BME Tech)', createdAt: new Date(new Date(relDays(-9)).getTime() + 12 * 60_000).toISOString() },
-    { id: 'clact-005', callLogId: 'CL-0003', action: 'CONVERTED_TO_WO', fromStatus: 'Acknowledged', toStatus: 'Converted to WO', note: 'Converted into Work Order WO-009 (CAPA required for Life Support).', performedBy: 'Rajesh Patel (Sr. BME Tech)', createdAt: new Date(new Date(relDays(-9)).getTime() + 15 * 60_000).toISOString() },
-    { id: 'clact-006', callLogId: 'CL-0004', action: 'LOGGED', fromStatus: null, toStatus: 'New', note: 'QR Scan call logged for ICU Mechanical Ventilator #1.', performedBy: 'Ananya Sharma (BME Head)', createdAt: relMinutes(-110) },
-    { id: 'clact-007', callLogId: 'CL-0004', action: 'ACKNOWLEDGED', fromStatus: 'New', toStatus: 'Acknowledged', note: 'Assigned bedside flow-sensor check; technician en route.', performedBy: 'Rajesh Patel (Sr. BME Tech)', createdAt: relMinutes(-92) },
-    { id: 'clact-008', callLogId: 'CL-0005', action: 'LOGGED', fromStatus: null, toStatus: 'New', note: 'Walk-in complaint logged for ICU Mechanical Ventilator #1.', performedBy: 'Rajesh Patel (Sr. BME Tech)', createdAt: relDays(-24) },
-    { id: 'clact-009', callLogId: 'CL-0005', action: 'CLOSED', fromStatus: 'Acknowledged', toStatus: 'Closed', note: 'Flow sensor water trap drained and zero-calibrated; closed.', performedBy: 'Rajesh Patel (Sr. BME Tech)', createdAt: new Date(new Date(relDays(-24)).getTime() + 55 * 60_000).toISOString() },
-    { id: 'clact-010', callLogId: 'CL-0006', action: 'CONVERTED_TO_WO', fromStatus: 'Acknowledged', toStatus: 'Converted to WO', note: 'Converted to inspection Work Order WO-006.', performedBy: 'Ananya Sharma (BME Head)', createdAt: relMinutes(-360) },
-    { id: 'clact-011', callLogId: 'CL-0007', action: 'CONVERTED_TO_WO', fromStatus: 'Acknowledged', toStatus: 'Converted to WO', note: 'Converted to corrective Work Order WO-004.', performedBy: 'Rajesh Patel (Sr. BME Tech)', createdAt: relMinutes(-580) },
-    { id: 'clact-012', callLogId: 'CL-0008', action: 'RESOLVED_AT_CALL', fromStatus: 'Acknowledged', toStatus: 'Resolved at Call', note: 'Thermal paper jam cleared at ER Stat Lab without WO.', performedBy: 'Rajesh Patel (Sr. BME Tech)', createdAt: relMinutes(-1535) },
-    { id: 'clact-013', callLogId: 'CL-0009', action: 'RESOLVED_AT_CALL', fromStatus: 'Acknowledged', toStatus: 'Resolved at Call', note: 'Replacement skin temperature probe delivered and verified.', performedBy: 'Rajesh Patel (Sr. BME Tech)', createdAt: relMinutes(-180) },
-  ];
-
-  return { callLogs, callLogActivities };
+  if (store.demoLastResetIstDate !== todayIst || hasSkewedPrioritySeed) {
+    const seed = buildDynamicHospitalSeed(nowMs);
+    store.hospital = seed.hospital;
+    store.departments = seed.departments;
+    store.vendors = seed.vendors;
+    store.assets = seed.assets;
+    store.capas = seed.capas;
+    store.workOrders = seed.workOrders;
+    store.activities = seed.activities;
+    store.photos = seed.photos;
+    store.pmSchedules = seed.pmSchedules;
+    store.pmExecutions = [];
+    store.calibrations = seed.calibrations;
+    store.contracts = seed.contracts;
+    store.complianceRecords = seed.complianceRecords;
+    store.notifications = seed.notifications;
+    store.scheduledReports = seed.scheduledReports;
+    store.callLogs = seed.callLogs;
+    store.callLogActivities = seed.callLogActivities;
+    store.demoLastResetIstDate = todayIst;
+    mutated = true;
+  }
+  return mutated;
 }
 
 function loadStore(): StaticStore {
@@ -1042,37 +342,98 @@ function loadStore(): StaticStore {
       if (raw) {
         const parsed = JSON.parse(raw) as StaticStore;
         if (parsed && parsed.version === 1 && Array.isArray(parsed.assets)) {
+          let mutated = false;
+          const freshSeed = buildDynamicHospitalSeed(Date.now());
           if (!Array.isArray(parsed.demoRequests)) {
             parsed.demoRequests = [];
+            mutated = true;
           }
           if (!Array.isArray(parsed.demoRequestNotes)) {
             parsed.demoRequestNotes = [];
+            mutated = true;
           }
-          if (!Array.isArray(parsed.subscriptionPlans) || parsed.subscriptionPlans.length === 0) {
-            const fresh = createInitialStore();
-            parsed.subscriptionPlans = fresh.subscriptionPlans;
+          if (
+            !Array.isArray(parsed.subscriptionPlans) ||
+            parsed.subscriptionPlans.length === 0 ||
+            parsed.subscriptionPlans.some((p) => p.features.some((f) => /JCI|Compliance Binder/i.test(f)))
+          ) {
+            parsed.subscriptionPlans = freshSeed.subscriptionPlans;
+            mutated = true;
           }
           if (!Array.isArray(parsed.saasClients) || parsed.saasClients.length === 0) {
-            const fresh = createInitialStore();
-            parsed.saasClients = fresh.saasClients;
+            parsed.saasClients = freshSeed.saasClients;
+            mutated = true;
+          } else {
+            for (const client of parsed.saasClients) {
+              if (Array.isArray(client.enabledModules) && !client.enabledModules.includes('CALL_LOG')) {
+                client.enabledModules = [...client.enabledModules, 'CALL_LOG'];
+                mutated = true;
+              }
+              if (/^(cmms\.sunmedx-flagship\.org|demo\.sunmedx\.sbs|https:\/\/demo\.sunmedx\.sbs\/?)$/i.test(client.customDomain || '')) {
+                client.customDomain = '';
+                mutated = true;
+              }
+            }
           }
           if (!parsed.paymentGatewayConfig) {
-            const fresh = createInitialStore();
-            parsed.paymentGatewayConfig = fresh.paymentGatewayConfig;
+            parsed.paymentGatewayConfig = freshSeed.paymentGatewayConfig;
+            mutated = true;
           }
           if (!Array.isArray(parsed.saasInvoices)) {
-            const fresh = createInitialStore();
-            parsed.saasInvoices = fresh.saasInvoices;
+            parsed.saasInvoices = freshSeed.saasInvoices;
+            mutated = true;
           }
           if (!Array.isArray(parsed.callLogs) || parsed.callLogs.length === 0) {
-            const seededCalls = createSeedCallLogsAndActivities();
-            parsed.callLogs = seededCalls.callLogs;
-            parsed.callLogActivities = seededCalls.callLogActivities;
+            parsed.callLogs = freshSeed.callLogs;
+            parsed.callLogActivities = freshSeed.callLogActivities;
+            mutated = true;
           }
           if (!Array.isArray(parsed.callLogActivities)) {
-            parsed.callLogActivities = createSeedCallLogsAndActivities().callLogActivities;
+            parsed.callLogActivities = freshSeed.callLogActivities;
+            mutated = true;
+          }
+          const hasLegacyCompliance =
+            !Array.isArray(parsed.complianceRecords) ||
+            parsed.complianceRecords.some(
+              (r) =>
+                r.standard !== 'NABH' ||
+                /^(3\.7|3\.8|FMS|EC\.|MDR|MD-Rule)/i.test(r.clauseId || '')
+            );
+          if (hasLegacyCompliance) {
+            parsed.complianceRecords = freshSeed.complianceRecords;
+            mutated = true;
+          }
+          if (Array.isArray(parsed.pmSchedules)) {
+            for (const pm of parsed.pmSchedules) {
+              if (pm.standardClause !== 'NABH') {
+                pm.standardClause = 'NABH';
+                mutated = true;
+              }
+            }
+          }
+          if (Array.isArray(parsed.photos)) {
+            const pho2 = parsed.photos.find((p) => p.id === 'pho-002');
+            const freshPho2 = freshSeed.photos.find((p) => p.id === 'pho-002');
+            if (pho2 && freshPho2 && pho2.imageUrl.includes('FMS.8.1')) {
+              pho2.imageUrl = freshPho2.imageUrl;
+              mutated = true;
+            }
+          }
+          if (Array.isArray(parsed.workOrders)) {
+            const wo8 = parsed.workOrders.find((w) => w.id === 'wo-008');
+            const freshWo8 = freshSeed.workOrders.find((w) => w.id === 'wo-008');
+            if (wo8 && freshWo8 && wo8.partsUsed && /IEC\s*60601/i.test(wo8.partsUsed)) {
+              wo8.partsUsed = freshWo8.partsUsed;
+              mutated = true;
+            }
           }
           memoryStore = parsed;
+          if (ensureDailyDemoResetOnStaticStore(parsed)) {
+            mutated = true;
+          }
+          if (mutated) {
+            saveStore(parsed);
+          }
           return memoryStore;
         }
       }
@@ -1420,6 +781,11 @@ function requireAuthUser(store: StaticStore, token: string | null): StoredUser {
   if (!user) {
     throw new StaticApiError(401, 'Invalid or inactive user session');
   }
+  if (user.expiresAt && new Date(user.expiresAt).getTime() <= Date.now()) {
+    user.active = false;
+    saveStore(store);
+    throw new StaticApiError(401, 'Demo credentials have expired. Please request a fresh demo workspace.');
+  }
   return user;
 }
 
@@ -1440,12 +806,28 @@ export async function handleStaticApiRequest<T = unknown>(
   const query = parsedUrl.searchParams;
   const store = loadStore();
 
-  // Public routes
+  // Auth-gated OpenAPI specification (blocked for demo users, filtered for non-Super-Admin)
   if (method === 'GET' && apiPath === '/openapi.json') {
-    return openApiSpec as T;
+    const caller = requireAuthUser(store, token);
+    if (caller.isDemo) {
+      throw new StaticApiError(403, 'API Explorer is disabled in demo preview mode.');
+    }
+    if (caller.role === 'SUPER_ADMIN') {
+      return openApiSpec as T;
+    }
+    const restrictedPrefixes = ['/auth/bootstrap', '/admin/', '/demo-requests', '/platform/', '/webhooks/', '/users'];
+    const filteredPaths = Object.fromEntries(
+      Object.entries(openApiSpec.paths).filter(
+        ([path]) => !restrictedPrefixes.some((prefix) => path.startsWith(prefix))
+      )
+    );
+    return { ...openApiSpec, paths: filteredPaths } as T;
   }
 
   if (method === 'GET' && apiPath === '/auth/status') {
+    if (ensureDailyDemoResetOnStaticStore(store)) {
+      saveStore(store);
+    }
     return {
       bootstrapped: store.workspaceClaimed,
       envPasscodeConfigured: false,
@@ -1538,14 +920,42 @@ export async function handleStaticApiRequest<T = unknown>(
       throw new StaticApiError(400, 'Email and password are required.');
     }
     const cleanEmail = b.email.trim().toLowerCase();
+    const nowMs = Date.now();
+    store.loginAttempts = store.loginAttempts || {};
+    const attempt = store.loginAttempts[cleanEmail];
+    if (attempt && attempt.resetAt > nowMs && attempt.count >= 5) {
+      throw new StaticApiError(429, 'Too many failed sign-in attempts. Please try again in 15 minutes.');
+    }
+
     const user = store.users.find((u) => u.email.toLowerCase() === cleanEmail);
     if (!user || !user.active) {
+      store.loginAttempts[cleanEmail] =
+        attempt && attempt.resetAt > nowMs
+          ? { count: attempt.count + 1, resetAt: attempt.resetAt }
+          : { count: 1, resetAt: nowMs + 15 * 60 * 1000 };
+      saveStore(store);
       throw new StaticApiError(401, 'Invalid email or password.');
+    }
+    if (user.expiresAt && new Date(user.expiresAt).getTime() <= nowMs) {
+      user.active = false;
+      saveStore(store);
+      throw new StaticApiError(401, 'Your demo credentials have expired (24h limit). Submit a new demo request for fresh access.');
     }
     const valid = await verifyPassword(b.password, user.passwordHash);
     if (!valid) {
+      store.loginAttempts[cleanEmail] =
+        attempt && attempt.resetAt > nowMs
+          ? { count: attempt.count + 1, resetAt: attempt.resetAt }
+          : { count: 1, resetAt: nowMs + 15 * 60 * 1000 };
+      saveStore(store);
       throw new StaticApiError(401, 'Invalid email or password.');
     }
+    delete store.loginAttempts[cleanEmail];
+    if (user.isDemo) {
+      ensureDailyDemoResetOnStaticStore(store, nowMs);
+    }
+    saveStore(store);
+
     const client = user.role === 'SUPER_ADMIN' ? undefined : store.saasClients[0];
     const tenantBranding: AuthUserTenantBranding | null = client
       ? {
@@ -1571,6 +981,7 @@ export async function handleStaticApiRequest<T = unknown>(
         departmentId: user.departmentId,
         vendorId: user.vendorId,
         isDemo: Boolean(user.isDemo),
+        expiresAt: user.expiresAt ?? null,
       },
       tenantBranding,
     } as T;
@@ -1665,9 +1076,11 @@ export async function handleStaticApiRequest<T = unknown>(
     }
 
     const id = randomId('demo');
-    const createdAt = new Date().toISOString();
+    const nowMs = Date.now();
+    const createdAt = new Date(nowMs).toISOString();
+    ensureDailyDemoResetOnStaticStore(store, nowMs);
 
-    let demoCredentials: { email: string; password: string; role: UserRole } | undefined;
+    let demoCredentials: { email: string; password: string; role: UserRole; expiresAt: string; emailDispatched?: boolean } | undefined;
     if (preferredContact === 'LIVE_DEMO') {
       const demoRole: UserRole =
         role === 'BIOMEDICAL_ENGINEER'
@@ -1677,7 +1090,8 @@ export async function handleStaticApiRequest<T = unknown>(
           : role === 'BME_HEAD'
           ? 'BME_HEAD'
           : 'HOSPITAL_ADMIN';
-      const demoEmail = `demo-${id.slice(5)}@demo.sunmedx.org`;
+      const demoEmail = `demo-${id.slice(5)}@demo.sunmedx.sbs`;
+      const demoExpiresAt = new Date(nowMs + 24 * 60 * 60 * 1000).toISOString();
       const upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
       const lower = 'abcdefghijkmnpqrstuvwxyz';
       const digits = '23456789';
@@ -1711,9 +1125,16 @@ export async function handleStaticApiRequest<T = unknown>(
         passwordHash: demoHash,
         active: true,
         isDemo: true,
+        expiresAt: demoExpiresAt,
         createdAt,
       });
-      demoCredentials = { email: demoEmail, password: demoPassword, role: demoRole };
+      demoCredentials = {
+        email: demoEmail,
+        password: demoPassword,
+        role: demoRole,
+        expiresAt: demoExpiresAt,
+        emailDispatched: false,
+      };
     }
 
     store.demoRequests.unshift({
@@ -1939,7 +1360,7 @@ export async function handleStaticApiRequest<T = unknown>(
   }
 
   // SaaS Super Admin Control Plane endpoints
-  const ALL_MODULES: CmmsModuleKey[] = ['ASSETS', 'WORK_ORDERS', 'PM', 'CALIBRATION', 'CONTRACTS', 'COMPLIANCE', 'API_DOCS'];
+  const ALL_MODULES: CmmsModuleKey[] = ['ASSETS', 'WORK_ORDERS', 'CALL_LOG', 'PM', 'CALIBRATION', 'CONTRACTS', 'COMPLIANCE', 'API_DOCS'];
 
   if (method === 'GET' && apiPath === '/platform/overview') {
     requireRole(authUser, 'SUPER_ADMIN');
@@ -3157,7 +2578,7 @@ export async function handleStaticApiRequest<T = unknown>(
       make: asset?.make,
       model: asset?.model,
       hospital: store.hospital.name,
-      accreditationTrace: 'ISO/IEC 17025 · NABL Traceable Certificate',
+      accreditationTrace: 'NABL Traceable Calibration Certificate',
     } as T;
   }
 
@@ -3223,7 +2644,7 @@ export async function handleStaticApiRequest<T = unknown>(
       if (!b.notes?.trim()) throw new StaticApiError(400, 'Visit notes are required.');
       const logs = ctr.visitLog ? [...ctr.visitLog] : [];
       logs.unshift({
-        date: new Date().toISOString().slice(0, 10),
+        date: getIstDateKey(),
         engineer: b.engineer?.trim() || 'Vendor Service Engineer',
         notes: b.notes.trim(),
       });
@@ -3252,13 +2673,14 @@ export async function handleStaticApiRequest<T = unknown>(
     return { vendor, workOrders: wos, assets } as T;
   }
 
-  // Compliance
+  // Accreditation Readiness (NABH 6th Edition)
   if (method === 'GET' && apiPath === '/compliance/score') {
-    const records = [...store.complianceRecords].sort(
-      (a, b) => a.standard.localeCompare(b.standard) || a.clauseId.localeCompare(b.clauseId)
-    );
+    const records = [...store.complianceRecords]
+      .filter((r) => r.standard === 'NABH')
+      .sort((a, b) => a.id.localeCompare(b.id));
     const summary = calculateComplianceReadiness(records);
-    return { summary, records } as T;
+    const nabhReport = computeNabhReportFromStore(store);
+    return { summary, records, nabhReport } as T;
   }
 
   const clauseMatch = apiPath.match(/^\/compliance\/clauses\/([^/]+)$/);
@@ -3284,15 +2706,12 @@ export async function handleStaticApiRequest<T = unknown>(
   }
 
   if (method === 'GET' && apiPath === '/compliance/binder') {
-    const requestedStandard = (query.get('standard') || 'NABH').toUpperCase();
-    const allRecords = [...store.complianceRecords].sort(
-      (a, b) => a.standard.localeCompare(b.standard) || a.clauseId.localeCompare(b.clauseId)
-    );
+    const requestedStandard = 'NABH';
+    const allRecords = [...store.complianceRecords]
+      .filter((r) => r.standard === 'NABH')
+      .sort((a, b) => a.id.localeCompare(b.id));
     const summary = calculateComplianceReadiness(allRecords);
-    const records =
-      requestedStandard && requestedStandard !== 'ALL'
-        ? allRecords.filter((r) => r.standard === requestedStandard)
-        : allRecords;
+    const assets = store.assets.map((a) => enrichAsset(store, a));
 
     const closedWorkOrders = store.workOrders
       .filter((w) => w.status === 'CLOSED')
@@ -3325,17 +2744,14 @@ export async function handleStaticApiRequest<T = unknown>(
         };
       });
 
-    const qualificationMap: Record<UserRole, string> = {
-      SUPER_ADMIN: 'Certified Clinical Engineering Systems Lead (CCESL)',
-      BME_HEAD: 'M.Tech Biomedical Eng. · NABH/JCI Lead Assessor',
-      BME_TECHNICIAN: 'B.E. Biomedical · OEM Ventilator & Defib Certified',
-      CALIBRATION_LAB: 'ISO/IEC 17025 NABL Accredited Metrologist',
-      VENDOR: 'OEM Factory-Trained Field Service Engineer',
-      HOSPITAL_ADMIN: 'MHA Healthcare Operations & Quality Governance',
-    };
-
+    const validUntilIst = getIstDateKey(Date.now() + 365 * 86_400_000);
     const technicians = store.users
-      .filter((u) => u.active && ['BME_HEAD', 'BME_TECHNICIAN', 'CALIBRATION_LAB', 'VENDOR', 'SUPER_ADMIN'].includes(u.role))
+      .filter(
+        (u) =>
+          u.active &&
+          !u.isDemo &&
+          ['BME_HEAD', 'BME_TECHNICIAN', 'CALIBRATION_LAB', 'VENDOR', 'SUPER_ADMIN'].includes(u.role)
+      )
       .sort((a, b) => a.name.localeCompare(b.name))
       .map((u) => {
         const cleanName = u.name.replace(/\(.*?\)/g, '').trim().toLowerCase();
@@ -3346,22 +2762,25 @@ export async function handleStaticApiRequest<T = unknown>(
         return {
           id: u.id,
           name: u.name,
-          email: u.email,
           role: u.role,
-          qualification: qualificationMap[u.role] || 'Biomedical Engineering Specialist',
+          qualification: STAFF_QUALIFICATION_MAP[u.role] || 'Biomedical Engineering Specialist',
           totalWorkOrders: assignedWos.length,
           closedWorkOrders: assignedWos.filter((w) => w.status === 'CLOSED').length,
-          validUntil: '2027-12-31',
+          validUntil: validUntilIst,
         };
       });
+
+    const nabhReport = computeNabhReportFromStore(store);
 
     return {
       generatedAt: new Date().toISOString(),
       hospital: `${store.hospital.name} (${store.hospital.code})`,
       standard: requestedStandard,
       summary,
-      records,
+      nabhReport,
+      records: allRecords,
       allRecords,
+      assets,
       pmEvidence,
       closedWorkOrders,
       correctiveWorkOrders,
@@ -3658,6 +3077,7 @@ export async function handleStaticApiRequest<T = unknown>(
       technicians,
       complianceScore: complianceSummary.overallScore,
       complianceByStandard: complianceSummary.byStandard,
+      nabhReport: computeNabhReportFromStore(store, nowMs),
       recentActivity,
       vendorSummary,
       openCallsCount: store.callLogs.filter((cl) => cl.status === 'New' || cl.status === 'Acknowledged').length,
@@ -3720,8 +3140,19 @@ export async function handleStaticApiRequest<T = unknown>(
     return { ok: true } as T;
   }
 
-  // Users (exclude Super Admin & foreign demo visitor accounts in demo/tenant context)
+  // Users (exclude Super Admin & foreign demo visitor accounts; isolate demo sessions)
   if (method === 'GET' && apiPath === '/users/directory') {
+    if (authUser.isDemo) {
+      return [
+        {
+          id: authUser.id,
+          email: authUser.email,
+          name: authUser.name,
+          role: authUser.role,
+          departmentId: authUser.departmentId ?? null,
+        },
+      ] as T;
+    }
     const tenantOnly = authUser.role !== 'SUPER_ADMIN' || query.get('tenantOnly') === '1';
     return store.users
       .filter((u) => {
@@ -3741,6 +3172,9 @@ export async function handleStaticApiRequest<T = unknown>(
 
   if (method === 'GET' && apiPath === '/users') {
     requireRole(authUser, 'SUPER_ADMIN', 'BME_HEAD');
+    if (authUser.isDemo) {
+      throw new StaticApiError(403, 'User Access directory is disabled in demo preview mode.');
+    }
     const tenantOnly = authUser.role !== 'SUPER_ADMIN' || query.get('tenantOnly') === '1';
     return store.users
       .filter((u) => {
@@ -3764,6 +3198,9 @@ export async function handleStaticApiRequest<T = unknown>(
 
   if (method === 'POST' && apiPath === '/users') {
     requireRole(authUser, 'SUPER_ADMIN');
+    if (authUser.isDemo) {
+      throw new StaticApiError(403, 'User creation is disabled in demo preview mode.');
+    }
     const b = (body || {}) as { email?: string; name?: string; role?: UserRole; password?: string; vendorId?: string };
     if (!b.email?.includes('@') || !b.name?.trim() || !b.role || !b.password || b.password.length < 8) {
       throw new StaticApiError(400, 'Valid email, name, role, and password (8+ chars) are required.');
@@ -3795,6 +3232,10 @@ export async function handleStaticApiRequest<T = unknown>(
     } as T;
   }
 
+  if (apiPath.startsWith('/users/')) {
+    throw new StaticApiError(403, 'User account modifications are restricted to Super Administrators.');
+  }
+
   if (method === 'POST' && apiPath === '/system/run-checks') {
     requireRole(authUser, 'BME_HEAD', 'SUPER_ADMIN');
     const summary = runChecksOnStore(store);
@@ -3820,14 +3261,15 @@ export async function handleStaticApiRequest<T = unknown>(
       .sort((a, b) => b.receivedAt.localeCompare(a.receivedAt))
       .map((cl) => enrichCallLog(store, cl));
 
+    const istBounds = istDateRangeToIsoBounds(fromDate, toDate);
     const items = allEnriched.filter((cl) => {
       if (statusFilter && statusFilter !== 'ALL' && cl.status !== statusFilter) return false;
       if (priorityFilter && priorityFilter !== 'ALL' && cl.priority !== priorityFilter) return false;
       if (departmentFilter && departmentFilter !== 'ALL' && cl.callerDepartment !== departmentFilter) return false;
       if (channelFilter && channelFilter !== 'ALL' && cl.channel !== channelFilter) return false;
       if (assetIdFilter && cl.assetId !== assetIdFilter) return false;
-      if (fromDate && cl.receivedAt.slice(0, 10) < fromDate) return false;
-      if (toDate && cl.receivedAt.slice(0, 10) > toDate) return false;
+      if (istBounds.fromIso && cl.receivedAt < istBounds.fromIso) return false;
+      if (istBounds.toIso && cl.receivedAt > istBounds.toIso) return false;
       if (search) {
         const hay = `${cl.id} ${cl.callerName} ${cl.callerDepartment} ${cl.assetName || ''} ${cl.assetSerial || ''} ${cl.assetFreeText || ''} ${cl.complaintDescription}`.toLowerCase();
         if (!hay.includes(search)) return false;
@@ -3835,7 +3277,6 @@ export async function handleStaticApiRequest<T = unknown>(
       return true;
     });
 
-    const todayPrefix = new Date().toISOString().slice(0, 10);
     const acked = allEnriched.filter((cl) => cl.responseTimeMinutes != null);
     const avgResponseMinutes =
       acked.length > 0
@@ -3850,7 +3291,7 @@ export async function handleStaticApiRequest<T = unknown>(
         openCalls: allEnriched.filter((cl) => cl.status === 'New' || cl.status === 'Acknowledged').length,
         unacknowledgedCount: allEnriched.filter((cl) => cl.status === 'New').length,
         avgResponseMinutes,
-        callsToday: allEnriched.filter((cl) => cl.receivedAt.slice(0, 10) === todayPrefix).length,
+        callsToday: allEnriched.filter((cl) => isTodayIst(cl.receivedAt)).length,
         convertedToWoPct: allEnriched.length > 0 ? Math.round((convertedCount / allEnriched.length) * 100) : 0,
       },
     } as T;
@@ -3987,9 +3428,9 @@ export async function handleStaticApiRequest<T = unknown>(
         const calFail = store.calibrations.find((c) => c.assetId === asset.id && c.isClinicallyBlocked);
         const pmOverdue = store.pmSchedules.find((p) => p.assetId === asset.id && p.status === 'OVERDUE');
         if (calFail) {
-          assetBlockReason = `Calibration failed (${calFail.protocolId} on ${calFail.performedAt.slice(0, 10)})`;
+          assetBlockReason = `Calibration failed (${calFail.protocolId} on ${formatIstDate(calFail.performedAt)})`;
         } else if (pmOverdue) {
-          assetBlockReason = `Overdue PM (${pmOverdue.checklistTemplateId} due ${pmOverdue.nextDueAt.slice(0, 10)})`;
+          assetBlockReason = `Overdue PM (${pmOverdue.checklistTemplateId} due ${formatIstDate(pmOverdue.nextDueAt)})`;
         } else {
           assetBlockReason = 'Device is flagged Clinically Blocked out of clinical service.';
         }
@@ -4206,6 +3647,42 @@ export async function handleStaticApiRequest<T = unknown>(
         workOrder: enrichWorkOrder(store, newWo),
       } as T;
     }
+  }
+
+  if (method === 'POST' && apiPath === '/admin/reset-demo') {
+    requireRole(authUser, 'SUPER_ADMIN');
+    const seed = buildDynamicHospitalSeed(Date.now());
+    store.hospital = seed.hospital;
+    store.departments = seed.departments;
+    store.vendors = seed.vendors;
+    store.assets = seed.assets;
+    store.capas = seed.capas;
+    store.workOrders = seed.workOrders;
+    store.activities = seed.activities;
+    store.photos = seed.photos;
+    store.pmSchedules = seed.pmSchedules;
+    store.pmExecutions = [];
+    store.calibrations = seed.calibrations;
+    store.contracts = seed.contracts;
+    store.complianceRecords = seed.complianceRecords;
+    store.notifications = seed.notifications;
+    store.scheduledReports = seed.scheduledReports;
+    store.callLogs = seed.callLogs;
+    store.callLogActivities = seed.callLogActivities;
+    saveStore(store);
+    return {
+      ok: true,
+      resetAt: seed.nowIso,
+      counts: {
+        assets: seed.assets.length,
+        callLogs: seed.callLogs.length,
+        workOrders: seed.workOrders.length,
+        pmSchedules: seed.pmSchedules.length,
+        calibrations: seed.calibrations.length,
+        capas: seed.capas.length,
+        complianceRecords: seed.complianceRecords.length,
+      },
+    } as T;
   }
 
   throw new StaticApiError(404, 'API endpoint not found');

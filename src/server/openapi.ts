@@ -76,10 +76,13 @@ export const openApiSpec = {
       get: { summary: 'Vendor-sandboxed assigned work orders and covered assets', responses: { '200': { description: 'Scoped vendor payload' } } },
     },
     '/compliance/score': {
-      get: { summary: 'Compute accreditation readiness score across NABH, JCI, TJC, CDSCO', responses: { '200': { description: 'Compliance score summary' } } },
+      get: { summary: 'Compute internal NABH 6th Edition accreditation readiness across 6 equipment areas', responses: { '200': { description: 'NABH readiness summary' } } },
     },
     '/compliance/binder': {
-      get: { summary: 'Generate accreditation compliance evidence binder', responses: { '200': { description: 'Binder payload' } } },
+      get: { summary: 'Generate NABH Evidence Pack payload', responses: { '200': { description: 'NABH Evidence Pack payload' } } },
+    },
+    '/admin/reset-demo': {
+      post: { summary: 'Regenerate live IST demo dataset relative to current time (SUPER_ADMIN only)', responses: { '200': { description: 'Demo data reset confirmation' } } },
     },
     '/dashboard/kpis': {
       get: { summary: 'Calculate MTBF, MTTR, PM compliance rate, fleet ageing & technician KPIs', responses: { '200': { description: 'KPI dashboard payload' } } },
