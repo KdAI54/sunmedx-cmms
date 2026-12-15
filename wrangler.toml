@@ -24,6 +24,6 @@ migrations_dir = "migrations"
 [vars]
 APP_URL = "https://demo.sunmedx.sbs"
 CORS_ALLOWED_ORIGINS = "https://demo.sunmedx.sbs,https://sunmedx.sbs"
-LEAD_ALERT_FROM_EMAIL = "alerts@demo.sunmedx.sbs"
-LEAD_ALERT_TO_EMAI = "krishnadigitalai@gmail.com"
+LEAD_ALERT_FROM_EMAIL = "leads@mail.sunmedx.sbs"
+LEAD_ALERT_TO_EMAI = "krishnadigitalai@gmail.com, leads@mail.sunmedx.sbs"
 # ...
