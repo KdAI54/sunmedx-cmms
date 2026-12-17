@@ -365,7 +365,14 @@ export type LeadStatus =
 
 export type EmailAlertStatus = 'PENDING' | 'SENT' | 'FAILED' | 'SKIPPED_UNCONFIGURED';
 
-export type LeadNoteType = 'CREATED' | 'NOTE' | 'STATUS_CHANGE' | 'ASSIGNMENT' | 'EMAIL_RETRY';
+export type LeadNoteType =
+  | 'CREATED'
+  | 'NOTE'
+  | 'STATUS_CHANGE'
+  | 'ASSIGNMENT'
+  | 'EMAIL_RETRY'
+  | 'EMAIL_CREDENTIALS'
+  | 'TEMPLATE_SENT';
 
 export interface LeadNote {
   id: string;
@@ -405,6 +412,7 @@ export interface DemoLead {
   emailStatus: EmailAlertStatus;
   emailError: string;
   convertedClientId?: string;
+  demoAccountEmail?: string;
   noteCount: number;
   createdAt: string;
   updatedAt: string;
@@ -416,6 +424,8 @@ export interface LeadsSummary {
   qualifiedOrScheduledCount: number;
   emailsSentCount: number;
   emailConfigured: boolean;
+  outboundMailConfigured?: boolean;
+  stageCounts?: Record<LeadStatus, number>;
 }
 
 export interface LeadsListResponse {
@@ -427,6 +437,42 @@ export interface LeadDetailResponse {
   lead: DemoLead;
   timeline: LeadNote[];
   emailConfigured: boolean;
+  outboundMailConfigured?: boolean;
+  demoCredentials?: {
+    email: string;
+    password: string;
+    role: UserRole;
+    expiresAt: string;
+    emailDispatched: boolean;
+  };
+}
+
+export type LeadTemplateTone = 'Executive' | 'Consultative' | 'Concise' | 'Technical';
+
+export interface LeadPipelineStageConfig {
+  stage: LeadStatus;
+  label: string;
+  description: string;
+  active: boolean;
+  autoSendTemplate: boolean;
+  defaultTemplateId: string | null;
+  sortOrder: number;
+}
+
+export interface LeadEmailTemplate {
+  id: string;
+  name: string;
+  stage: LeadStatus;
+  tone: LeadTemplateTone;
+  subject: string;
+  preheader: string;
+  body: string;
+  ctaLabel: string;
+  accentColor: string;
+  isDefault: boolean;
+  aiGenerated: boolean;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export type SaasClientStatus = 'TRIAL' | 'ACTIVE' | 'SUSPENDED';

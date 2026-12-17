@@ -230,7 +230,7 @@ const SUPER_ADMIN_NAV_GROUPS: NavGroup[] = [
       },
       {
         path: '/super-admin/leads',
-        label: 'Purchase Leads',
+        label: 'Leads & Funnel',
         icon: Inbox,
         roles: ['SUPER_ADMIN'],
       },

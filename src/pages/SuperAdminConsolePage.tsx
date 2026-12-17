@@ -542,7 +542,7 @@ export const SuperAdminConsolePage: React.FC<{ section: SuperAdminSection }> = (
                 SaaS Platform Control Plane
               </h1>
               <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
-                Manage purchase leads, white-label client tenants, RBAC policies, plans, and Razorpay/Stripe billing
+                Manage leads &amp; funnel stages, white-label client tenants, RBAC policies, plans, and Razorpay/Stripe billing
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -601,7 +601,7 @@ export const SuperAdminConsolePage: React.FC<{ section: SuperAdminSection }> = (
                   </p>
                 </div>
                 <div className="p-5">
-                  <p className="text-xs font-medium text-slate-500 dark:text-slate-400">Open Purchase Leads</p>
+                  <p className="text-xs font-medium text-slate-500 dark:text-slate-400">Open Leads &amp; Funnel</p>
                   <p className="mt-1 font-mono text-2xl font-bold tabular-nums text-blue-600 dark:text-blue-400">
                     {overview.metrics.openLeads}
                   </p>
@@ -610,7 +610,7 @@ export const SuperAdminConsolePage: React.FC<{ section: SuperAdminSection }> = (
                     onClick={() => navigate('/super-admin/leads')}
                     className="mt-0.5 inline-flex items-center gap-0.5 text-[11px] font-semibold text-[#211D70] hover:underline dark:text-[#FBBF24]"
                   >
-                    <span>Review Lead Inbox</span>
+                    <span>Open Leads &amp; Funnel</span>
                     <ArrowUpRight className="h-3 w-3" />
                   </button>
                 </div>

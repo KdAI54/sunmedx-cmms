@@ -14,8 +14,11 @@ import type {
   DemoLead,
   EmailAlertStatus,
   InvoiceStatus,
+  LeadEmailTemplate,
   LeadNote,
+  LeadPipelineStageConfig,
   LeadStatus,
+  LeadTemplateTone,
   PaymentGatewayConfig,
   PaymentGatewayMode,
   PaymentGatewayProvider,
@@ -29,6 +32,11 @@ import type {
   WorkOrderStatus,
 } from '../types/cmms.ts';
 import { randomId } from './crypto.ts';
+import {
+  buildDefaultLeadTemplates,
+  DEFAULT_PIPELINE_STAGES,
+  normalizePipelineStages,
+} from './leadTemplates.ts';
 import { isRazorpayConfiguredEnv, isStripeConfiguredEnv, getPublicGatewayKeysEnv } from './services.ts';
 import type { DbClient, ObjectStore, RuntimeEnv } from './types.ts';
 
@@ -516,10 +524,92 @@ export function mapLeadRow(r: Record<string, unknown>): DemoLead {
     emailStatus: String(r.email_status ?? r.emailStatus ?? 'PENDING') as EmailAlertStatus,
     emailError: String(r.email_error ?? r.emailError ?? ''),
     convertedClientId: String(r.converted_client_id ?? r.convertedClientId ?? ''),
+    demoAccountEmail: String(r.demo_account_email ?? r.demoAccountEmail ?? ''),
     noteCount: Number(r.note_count ?? r.noteCount ?? 0),
     createdAt: String(r.created_at ?? r.createdAt ?? ''),
     updatedAt: String(r.updated_at || r.created_at || ''),
   };
+}
+
+export function mapLeadTemplateRow(r: Record<string, unknown>): LeadEmailTemplate {
+  return {
+    id: String(r.id),
+    name: String(r.name ?? ''),
+    stage: String(r.stage || 'NEW') as LeadStatus,
+    tone: String(r.tone || 'Consultative') as LeadTemplateTone,
+    subject: String(r.subject ?? ''),
+    preheader: String(r.preheader ?? ''),
+    body: String(r.body ?? ''),
+    ctaLabel: String(r.cta_label ?? r.ctaLabel ?? ''),
+    accentColor: String(r.accent_color ?? r.accentColor ?? '#211D70'),
+    isDefault: Boolean(r.is_default ?? r.isDefault),
+    aiGenerated: Boolean(r.ai_generated ?? r.aiGenerated),
+    createdAt: String(r.created_at ?? r.createdAt ?? ''),
+    updatedAt: String(r.updated_at || r.created_at || ''),
+  };
+}
+
+export async function ensureLeadTemplatesSeedAsync(db: DbClient): Promise<void> {
+  const existing = await db
+    .get<{ cnt: number }>(`SELECT COUNT(*) as cnt FROM lead_email_templates`)
+    .catch(() => null);
+  if (!existing || Number(existing.cnt) > 0) return;
+
+  const nowIso = new Date().toISOString();
+  for (const tpl of buildDefaultLeadTemplates(nowIso)) {
+    await db.run(
+      `INSERT OR IGNORE INTO lead_email_templates (
+        id, name, stage, tone, subject, preheader, body, cta_label, accent_color, is_default, ai_generated, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        tpl.id,
+        tpl.name,
+        tpl.stage,
+        tpl.tone,
+        tpl.subject,
+        tpl.preheader,
+        tpl.body,
+        tpl.ctaLabel,
+        tpl.accentColor,
+        tpl.isDefault ? 1 : 0,
+        tpl.aiGenerated ? 1 : 0,
+        tpl.createdAt,
+        tpl.updatedAt,
+      ]
+    );
+  }
+}
+
+export async function getLeadPipelineStagesAsync(db: DbClient): Promise<LeadPipelineStageConfig[]> {
+  const row = await db
+    .get<{ value: string }>(`SELECT value FROM app_config WHERE key = 'lead_pipeline_stages'`)
+    .catch(() => null);
+  if (!row?.value) {
+    await db
+      .run(`INSERT OR IGNORE INTO app_config (key, value) VALUES ('lead_pipeline_stages', ?)`, [
+        JSON.stringify(DEFAULT_PIPELINE_STAGES),
+      ])
+      .catch(() => {});
+    return DEFAULT_PIPELINE_STAGES;
+  }
+  try {
+    return normalizePipelineStages(JSON.parse(row.value));
+  } catch {
+    return DEFAULT_PIPELINE_STAGES;
+  }
+}
+
+export async function saveLeadPipelineStagesAsync(
+  db: DbClient,
+  stages: LeadPipelineStageConfig[]
+): Promise<LeadPipelineStageConfig[]> {
+  const normalized = normalizePipelineStages(stages);
+  await db.run(
+    `INSERT INTO app_config (key, value) VALUES ('lead_pipeline_stages', ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+    [JSON.stringify(normalized)]
+  );
+  return normalized;
 }
 
 export async function getGatewayConfigAsync(db: DbClient, env: RuntimeEnv): Promise<PaymentGatewayConfig> {

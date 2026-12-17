@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { buildDefaultLeadTemplates, DEFAULT_PIPELINE_STAGES } from '../api/leadTemplates.ts';
 import { buildDynamicHospitalSeed, makeEvidenceSvg } from './seedData.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
@@ -330,6 +331,22 @@ export function initSchemaAndSeed() {
       created_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS lead_email_templates (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      stage TEXT NOT NULL,
+      tone TEXT NOT NULL DEFAULT 'Consultative',
+      subject TEXT NOT NULL,
+      preheader TEXT NOT NULL DEFAULT '',
+      body TEXT NOT NULL,
+      cta_label TEXT NOT NULL DEFAULT '',
+      accent_color TEXT NOT NULL DEFAULT '#211D70',
+      is_default INTEGER NOT NULL DEFAULT 0,
+      ai_generated INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS subscription_plans (
       id TEXT PRIMARY KEY,
       code TEXT NOT NULL UNIQUE,
@@ -602,6 +619,41 @@ export function initSchemaAndSeed() {
         inv.paidAt,
         inv.createdAt
       );
+    }
+
+    const existingPipelineCfg = db.prepare(`SELECT value FROM app_config WHERE key = 'lead_pipeline_stages'`).get();
+    if (!existingPipelineCfg) {
+      db.prepare(`INSERT OR IGNORE INTO app_config (key, value) VALUES ('lead_pipeline_stages', ?)`).run(
+        JSON.stringify(DEFAULT_PIPELINE_STAGES)
+      );
+    }
+
+    const existingLeadTemplates = db.prepare(`SELECT COUNT(*) as cnt FROM lead_email_templates`).get() as {
+      cnt: number;
+    };
+    if (existingLeadTemplates.cnt === 0) {
+      const insertTpl = db.prepare(`
+        INSERT OR IGNORE INTO lead_email_templates (
+          id, name, stage, tone, subject, preheader, body, cta_label, accent_color, is_default, ai_generated, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const tpl of buildDefaultLeadTemplates(seed.nowIso)) {
+        insertTpl.run(
+          tpl.id,
+          tpl.name,
+          tpl.stage,
+          tpl.tone,
+          tpl.subject,
+          tpl.preheader,
+          tpl.body,
+          tpl.ctaLabel,
+          tpl.accentColor,
+          tpl.isDefault ? 1 : 0,
+          tpl.aiGenerated ? 1 : 0,
+          tpl.createdAt,
+          tpl.updatedAt
+        );
+      }
     }
   };
 

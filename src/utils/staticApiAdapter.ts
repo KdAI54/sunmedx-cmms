@@ -21,8 +21,11 @@ import type {
   Department,
   EmailAlertStatus,
   Hospital,
+  LeadEmailTemplate,
   LeadNote,
+  LeadPipelineStageConfig,
   LeadStatus,
+  LeadTemplateTone,
   NotificationItem,
   PaymentGatewayConfig,
   PaymentGatewayMode,
@@ -41,6 +44,13 @@ import type {
   WorkOrderPhoto,
   WorkOrderStatus,
 } from '../types/cmms';
+import {
+  ALLOWED_TEMPLATE_TONES,
+  DEFAULT_PIPELINE_STAGES,
+  buildDefaultLeadTemplates,
+  normalizePipelineStages,
+  renderLeadTemplateText,
+} from '../api/leadTemplates';
 import { buildDynamicHospitalSeed } from '../db/seedData';
 import {
   calculateAssetRiskScore,
@@ -123,6 +133,8 @@ interface StaticStore {
   scheduledReports: ScheduledReport[];
   demoRequests: DemoRequestRecord[];
   demoRequestNotes: LeadNote[];
+  leadPipelineStages?: LeadPipelineStageConfig[];
+  leadEmailTemplates?: LeadEmailTemplate[];
   subscriptionPlans: SubscriptionPlan[];
   saasClients: SaasClient[];
   paymentGatewayConfig: PaymentGatewayConfig;
@@ -278,6 +290,8 @@ function createInitialStore(): StaticStore {
     scheduledReports: seed.scheduledReports,
     demoRequests: [],
     demoRequestNotes: [],
+    leadPipelineStages: DEFAULT_PIPELINE_STAGES.map((s) => ({ ...s })),
+    leadEmailTemplates: buildDefaultLeadTemplates(seed.nowIso),
     subscriptionPlans: seed.subscriptionPlans,
     saasClients: seed.saasClients,
     paymentGatewayConfig: seed.paymentGatewayConfig,
@@ -350,6 +364,16 @@ function loadStore(): StaticStore {
           }
           if (!Array.isArray(parsed.demoRequestNotes)) {
             parsed.demoRequestNotes = [];
+            mutated = true;
+          }
+          if (!Array.isArray(parsed.leadPipelineStages) || parsed.leadPipelineStages.length === 0) {
+            parsed.leadPipelineStages = DEFAULT_PIPELINE_STAGES.map((s) => ({ ...s }));
+            mutated = true;
+          } else {
+            parsed.leadPipelineStages = normalizePipelineStages(parsed.leadPipelineStages);
+          }
+          if (!Array.isArray(parsed.leadEmailTemplates) || parsed.leadEmailTemplates.length === 0) {
+            parsed.leadEmailTemplates = buildDefaultLeadTemplates();
             mutated = true;
           }
           if (
@@ -1195,9 +1219,94 @@ export async function handleStaticApiRequest<T = unknown>(
     emailStatus: r.emailStatus || 'SKIPPED_UNCONFIGURED',
     emailError: r.emailError || '',
     convertedClientId: r.convertedClientId || '',
+    demoAccountEmail: r.demoAccountEmail || '',
     noteCount: store.demoRequestNotes.filter((n) => n.demoRequestId === r.id).length,
     updatedAt: r.updatedAt || r.createdAt,
   });
+
+  const getStoreStages = (): LeadPipelineStageConfig[] => {
+    if (!Array.isArray(store.leadPipelineStages) || store.leadPipelineStages.length === 0) {
+      store.leadPipelineStages = DEFAULT_PIPELINE_STAGES.map((s) => ({ ...s }));
+    }
+    return normalizePipelineStages(store.leadPipelineStages);
+  };
+
+  const getStoreTemplates = (): LeadEmailTemplate[] => {
+    if (!Array.isArray(store.leadEmailTemplates) || store.leadEmailTemplates.length === 0) {
+      store.leadEmailTemplates = buildDefaultLeadTemplates();
+    }
+    return store.leadEmailTemplates;
+  };
+
+  const createDemoCredentialsForLead = async (lead: DemoRequestRecord, nowMs: number) => {
+    const demoRole: UserRole =
+      lead.role === 'BIOMEDICAL_ENGINEER'
+        ? 'BME_TECHNICIAN'
+        : lead.role === 'VENDOR_PARTNER'
+        ? 'VENDOR'
+        : lead.role === 'BME_HEAD'
+        ? 'BME_HEAD'
+        : 'HOSPITAL_ADMIN';
+    const upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+    const lower = 'abcdefghijkmnopqrstuvwxyz';
+    const digits = '23456789';
+    const symbols = '!@#$%';
+    const allChars = `${upper}${lower}${digits}${symbols}`;
+    const randInt = (max: number) => {
+      if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+        const buf = new Uint32Array(1);
+        crypto.getRandomValues(buf);
+        return buf[0] % max;
+      }
+      return Math.floor(Math.random() * max);
+    };
+    const pick = (pool: string) => pool[randInt(pool.length)];
+    const chars = [pick(upper), pick(lower), pick(digits), pick(symbols)];
+    for (let i = 0; i < 8; i += 1) chars.push(pick(allChars));
+    for (let i = chars.length - 1; i > 0; i -= 1) {
+      const j = randInt(i + 1);
+      [chars[i], chars[j]] = [chars[j], chars[i]];
+    }
+    const demoPassword = chars.join('');
+    const demoHash = await hashPassword(demoPassword);
+    const expiresAt = new Date(nowMs + 24 * 60 * 60 * 1000).toISOString();
+    const nowIso = new Date(nowMs).toISOString();
+
+    let demoEmail = (lead.demoAccountEmail || '').trim();
+    const existingDemo = demoEmail
+      ? store.users.find((u) => u.email.toLowerCase() === demoEmail.toLowerCase() && u.isDemo)
+      : undefined;
+
+    if (existingDemo && demoEmail) {
+      existingDemo.passwordHash = demoHash;
+      existingDemo.role = demoRole;
+      existingDemo.active = true;
+      existingDemo.expiresAt = expiresAt;
+    } else {
+      demoEmail = `demo-${lead.id.replace(/^demo-/, '')}@demo.sunmedx.sbs`;
+      store.users.push({
+        id: randomId('usr-demo'),
+        email: demoEmail,
+        name: `${lead.fullName} (Demo Visitor)`,
+        role: demoRole,
+        departmentId: demoRole === 'BME_TECHNICIAN' ? 'dept-icu' : null,
+        vendorId: demoRole === 'VENDOR' ? 'vend-01' : null,
+        passwordHash: demoHash,
+        active: true,
+        isDemo: true,
+        expiresAt,
+        createdAt: nowIso,
+      });
+      lead.demoAccountEmail = demoEmail;
+    }
+    return {
+      email: demoEmail,
+      password: demoPassword,
+      role: demoRole,
+      expiresAt,
+      emailDispatched: false,
+    };
+  };
 
   if (method === 'GET' && apiPath === '/demo-requests') {
     requireRole(authUser, 'SUPER_ADMIN');
@@ -1224,18 +1333,63 @@ export async function handleStaticApiRequest<T = unknown>(
     }
     list.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 
+    const stageCounts: Record<LeadStatus, number> = {
+      NEW: 0,
+      CONTACTED: 0,
+      QUALIFIED: 0,
+      DEMO_SCHEDULED: 0,
+      CLOSED_WON: 0,
+      ARCHIVED: 0,
+    };
+    for (const l of allNormalized) {
+      if (l.status in stageCounts) {
+        stageCounts[l.status] += 1;
+      }
+    }
+
     return {
       items: list,
       summary: {
         total: allNormalized.length,
-        newCount: allNormalized.filter((l) => l.status === 'NEW').length,
-        qualifiedOrScheduledCount: allNormalized.filter(
-          (l) => l.status === 'QUALIFIED' || l.status === 'DEMO_SCHEDULED'
-        ).length,
+        newCount: stageCounts.NEW,
+        qualifiedOrScheduledCount: stageCounts.QUALIFIED + stageCounts.DEMO_SCHEDULED,
         emailsSentCount: allNormalized.filter((l) => l.emailStatus === 'SENT').length,
         emailConfigured: false,
+        outboundMailConfigured: false,
+        stageCounts,
       },
     } as T;
+  }
+
+  if (method === 'POST' && apiPath === '/demo-requests/bulk-delete') {
+    requireRole(authUser, 'SUPER_ADMIN');
+    const rawIds = Array.isArray((body as { ids?: unknown })?.ids) ? (body as { ids: unknown[] }).ids : [];
+    const cleanIds = new Set(
+      rawIds.filter((v): v is string => typeof v === 'string' && v.trim().length > 0).map((v) => v.trim())
+    );
+    if (cleanIds.size === 0) {
+      throw new StaticApiError(400, 'Select at least one lead to delete.');
+    }
+    const deletedEmails = new Set(
+      store.demoRequests
+        .filter((r) => cleanIds.has(r.id) && r.demoAccountEmail)
+        .map((r) => r.demoAccountEmail!.toLowerCase())
+    );
+    const before = store.demoRequests.length;
+    store.demoRequests = store.demoRequests.filter((r) => !cleanIds.has(r.id));
+    const deletedCount = before - store.demoRequests.length;
+    store.demoRequestNotes = store.demoRequestNotes.filter((n) => !cleanIds.has(n.demoRequestId));
+    store.notifications = store.notifications.filter(
+      (n) => !(n.entityType === 'demo_request' && cleanIds.has(n.entityId))
+    );
+    store.saasClients = store.saasClients.map((c) =>
+      c.convertedFromLeadId && cleanIds.has(c.convertedFromLeadId) ? { ...c, convertedFromLeadId: '' } : c
+    );
+    if (deletedEmails.size > 0) {
+      store.users = store.users.filter((u) => !(u.isDemo && deletedEmails.has(u.email.toLowerCase())));
+    }
+    saveStore(store);
+    return { ok: true, deletedCount } as T;
   }
 
   const demoDetailMatch = apiPath.match(/^\/demo-requests\/([^/]+)$/);
@@ -1247,7 +1401,12 @@ export async function handleStaticApiRequest<T = unknown>(
     const timeline = store.demoRequestNotes
       .filter((n) => n.demoRequestId === id)
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-    return { lead: normalizeLead(rec), timeline, emailConfigured: false } as T;
+    return {
+      lead: normalizeLead(rec),
+      timeline,
+      emailConfigured: false,
+      outboundMailConfigured: false,
+    } as T;
   }
 
   if (method === 'PATCH' && demoDetailMatch) {
@@ -1269,6 +1428,14 @@ export async function handleStaticApiRequest<T = unknown>(
     const nextStatus = b.status !== undefined ? b.status : prevStatus;
     if (!allowedStatuses.has(nextStatus)) {
       throw new StaticApiError(400, 'Invalid lead pipeline status.');
+    }
+    const stages = getStoreStages();
+    const targetStage = stages.find((s) => s.stage === nextStatus);
+    if (nextStatus !== prevStatus && targetStage && !targetStage.active) {
+      throw new StaticApiError(
+        400,
+        `Pipeline stage "${targetStage.label}" is currently deactivated. Enable its toggle in Stage Controls first.`
+      );
     }
     const nextAssigned = typeof b.assignedTo === 'string' ? b.assignedTo.trim().slice(0, 120) : prevAssigned;
     const nowIso = new Date().toISOString();
@@ -1302,7 +1469,35 @@ export async function handleStaticApiRequest<T = unknown>(
     const timeline = store.demoRequestNotes
       .filter((n) => n.demoRequestId === id)
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-    return { lead: normalizeLead(rec), timeline, emailConfigured: false } as T;
+    return {
+      lead: normalizeLead(rec),
+      timeline,
+      emailConfigured: false,
+      outboundMailConfigured: false,
+    } as T;
+  }
+
+  if (method === 'DELETE' && demoDetailMatch) {
+    requireRole(authUser, 'SUPER_ADMIN');
+    const id = decodeURIComponent(demoDetailMatch[1]);
+    const idx = store.demoRequests.findIndex((r) => r.id === id);
+    if (idx === -1) throw new StaticApiError(404, 'Lead record not found.');
+    const removed = store.demoRequests[idx];
+    store.demoRequests.splice(idx, 1);
+    store.demoRequestNotes = store.demoRequestNotes.filter((n) => n.demoRequestId !== id);
+    store.notifications = store.notifications.filter(
+      (n) => !(n.entityType === 'demo_request' && n.entityId === id)
+    );
+    store.saasClients = store.saasClients.map((c) =>
+      c.convertedFromLeadId === id ? { ...c, convertedFromLeadId: '' } : c
+    );
+    if (removed.demoAccountEmail) {
+      store.users = store.users.filter(
+        (u) => !(u.isDemo && u.email.toLowerCase() === removed.demoAccountEmail!.toLowerCase())
+      );
+    }
+    saveStore(store);
+    return { ok: true, deletedId: id } as T;
   }
 
   const demoNoteMatch = apiPath.match(/^\/demo-requests\/([^/]+)\/notes$/);
@@ -1356,7 +1551,220 @@ export async function handleStaticApiRequest<T = unknown>(
     const timeline = store.demoRequestNotes
       .filter((n) => n.demoRequestId === id)
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-    return { lead: normalizeLead(rec), timeline, emailConfigured: false } as T;
+    return {
+      lead: normalizeLead(rec),
+      timeline,
+      emailConfigured: false,
+      outboundMailConfigured: false,
+    } as T;
+  }
+
+  const demoResendCredsMatch = apiPath.match(/^\/demo-requests\/([^/]+)\/resend-credentials$/);
+  if (method === 'POST' && demoResendCredsMatch) {
+    requireRole(authUser, 'SUPER_ADMIN');
+    const id = decodeURIComponent(demoResendCredsMatch[1]);
+    const rec = store.demoRequests.find((r) => r.id === id);
+    if (!rec) throw new StaticApiError(404, 'Lead record not found.');
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const creds = await createDemoCredentialsForLead(rec, nowMs);
+    rec.updatedAt = nowIso;
+    store.demoRequestNotes.unshift({
+      id: randomId('dnote'),
+      demoRequestId: id,
+      authorName: authUser.name,
+      authorRole: authUser.role,
+      noteType: 'EMAIL_CREDENTIALS',
+      body: `Issued fresh 24-hour demo credentials (${creds.email}) in preview mode.`,
+      createdAt: nowIso,
+    });
+    saveStore(store);
+    const timeline = store.demoRequestNotes
+      .filter((n) => n.demoRequestId === id)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    return {
+      lead: normalizeLead(rec),
+      timeline,
+      emailConfigured: false,
+      outboundMailConfigured: false,
+      demoCredentials: creds,
+    } as T;
+  }
+
+  const demoSendTplMatch = apiPath.match(/^\/demo-requests\/([^/]+)\/send-template$/);
+  if (method === 'POST' && demoSendTplMatch) {
+    requireRole(authUser, 'SUPER_ADMIN');
+    const id = decodeURIComponent(demoSendTplMatch[1]);
+    const rec = store.demoRequests.find((r) => r.id === id);
+    if (!rec) throw new StaticApiError(404, 'Lead record not found.');
+    const b = (body || {}) as {
+      templateId?: string;
+      subject?: string;
+      body?: string;
+    };
+    const templates = getStoreTemplates();
+    const tpl = b.templateId
+      ? templates.find((t) => t.id === b.templateId)
+      : templates.find((t) => t.stage === (rec.status || 'NEW') && t.isDefault) ||
+        templates.find((t) => t.stage === (rec.status || 'NEW'));
+    const rawBody = typeof b.body === 'string' && b.body.trim() ? b.body.trim() : tpl?.body || '';
+    if (!rawBody) throw new StaticApiError(400, 'Template email body is required.');
+    const subject = renderLeadTemplateText(
+      typeof b.subject === 'string' && b.subject.trim() ? b.subject.trim() : tpl?.subject || 'SunMedX Update',
+      normalizeLead(rec)
+    );
+    const nowIso = new Date().toISOString();
+    rec.updatedAt = nowIso;
+    store.demoRequestNotes.unshift({
+      id: randomId('dnote'),
+      demoRequestId: id,
+      authorName: authUser.name,
+      authorRole: authUser.role,
+      noteType: 'TEMPLATE_SENT',
+      body: `Template email "${tpl?.name || subject}" logged in preview mode (connect email provider on live server to deliver).`,
+      createdAt: nowIso,
+    });
+    saveStore(store);
+    const timeline = store.demoRequestNotes
+      .filter((n) => n.demoRequestId === id)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    return {
+      lead: normalizeLead(rec),
+      timeline,
+      emailConfigured: false,
+      outboundMailConfigured: false,
+      deliveryStatus: 'SKIPPED_UNCONFIGURED',
+      deliveryError: 'Static browser preview mode — deploy the Node server with BREVO_API_KEY or RESEND_API_KEY to send emails.',
+    } as T;
+  }
+
+  if (method === 'GET' && apiPath === '/leads/pipeline-config') {
+    requireRole(authUser, 'SUPER_ADMIN');
+    return {
+      stages: getStoreStages(),
+      templates: getStoreTemplates(),
+      emailConfigured: false,
+      outboundMailConfigured: false,
+      aiConfigured: false,
+    } as T;
+  }
+
+  if (method === 'PUT' && apiPath === '/leads/pipeline-config') {
+    requireRole(authUser, 'SUPER_ADMIN');
+    const b = (body || {}) as { stages?: LeadPipelineStageConfig[] };
+    if (!Array.isArray(b.stages) || b.stages.length === 0) {
+      throw new StaticApiError(400, 'Pipeline stages array is required.');
+    }
+    store.leadPipelineStages = normalizePipelineStages(b.stages);
+    saveStore(store);
+    return { stages: store.leadPipelineStages } as T;
+  }
+
+  if (method === 'POST' && apiPath === '/leads/templates') {
+    requireRole(authUser, 'SUPER_ADMIN');
+    const b = (body || {}) as Partial<LeadEmailTemplate>;
+    const name = typeof b.name === 'string' ? b.name.trim() : '';
+    const stage = b.stage || 'NEW';
+    const tone: LeadTemplateTone =
+      b.tone && ALLOWED_TEMPLATE_TONES.has(b.tone) ? b.tone : 'Consultative';
+    const subject = typeof b.subject === 'string' ? b.subject.trim() : '';
+    const preheader = typeof b.preheader === 'string' ? b.preheader.trim().slice(0, 240) : '';
+    const bodyText = typeof b.body === 'string' ? b.body.trim() : '';
+    const ctaLabel = typeof b.ctaLabel === 'string' ? b.ctaLabel.trim().slice(0, 80) : '';
+    const accentColor =
+      typeof b.accentColor === 'string' && /^#[0-9A-Fa-f]{6}$/.test(b.accentColor)
+        ? b.accentColor
+        : '#211D70';
+    if (name.length < 2 || subject.length < 3 || bodyText.length < 10) {
+      throw new StaticApiError(400, 'Template name, subject, and body are required.');
+    }
+    const templates = getStoreTemplates();
+    const isDefault = Boolean(b.isDefault);
+    if (isDefault) {
+      for (const t of templates) {
+        if (t.stage === stage) t.isDefault = false;
+      }
+    }
+    const nowIso = new Date().toISOString();
+    const created: LeadEmailTemplate = {
+      id: randomId('ltpl'),
+      name,
+      stage,
+      tone,
+      subject,
+      preheader,
+      body: bodyText,
+      ctaLabel,
+      accentColor,
+      isDefault,
+      aiGenerated: Boolean(b.aiGenerated),
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+    templates.unshift(created);
+    if (isDefault) {
+      store.leadPipelineStages = getStoreStages().map((s) =>
+        s.stage === stage ? { ...s, defaultTemplateId: created.id } : s
+      );
+    }
+    saveStore(store);
+    return { template: created } as T;
+  }
+
+  const tplItemMatch = apiPath.match(/^\/leads\/templates\/([^/]+)$/);
+  if (method === 'PUT' && tplItemMatch) {
+    requireRole(authUser, 'SUPER_ADMIN');
+    const id = decodeURIComponent(tplItemMatch[1]);
+    const templates = getStoreTemplates();
+    const tpl = templates.find((t) => t.id === id);
+    if (!tpl) throw new StaticApiError(404, 'Template not found.');
+    const b = (body || {}) as Partial<LeadEmailTemplate>;
+    const nextStage = b.stage || tpl.stage;
+    const isDefault = b.isDefault !== undefined ? Boolean(b.isDefault) : tpl.isDefault;
+    if (isDefault) {
+      for (const t of templates) {
+        if (t.stage === nextStage) t.isDefault = false;
+      }
+      store.leadPipelineStages = getStoreStages().map((s) =>
+        s.stage === nextStage ? { ...s, defaultTemplateId: id } : s
+      );
+    }
+    if (typeof b.name === 'string' && b.name.trim()) tpl.name = b.name.trim();
+    tpl.stage = nextStage;
+    if (b.tone && ALLOWED_TEMPLATE_TONES.has(b.tone)) tpl.tone = b.tone;
+    if (typeof b.subject === 'string' && b.subject.trim()) tpl.subject = b.subject.trim();
+    if (typeof b.preheader === 'string') tpl.preheader = b.preheader.trim().slice(0, 240);
+    if (typeof b.body === 'string' && b.body.trim()) tpl.body = b.body.trim();
+    if (typeof b.ctaLabel === 'string') tpl.ctaLabel = b.ctaLabel.trim().slice(0, 80);
+    if (typeof b.accentColor === 'string' && /^#[0-9A-Fa-f]{6}$/.test(b.accentColor)) {
+      tpl.accentColor = b.accentColor;
+    }
+    tpl.isDefault = isDefault;
+    tpl.updatedAt = new Date().toISOString();
+    saveStore(store);
+    return { template: tpl } as T;
+  }
+
+  if (method === 'DELETE' && tplItemMatch) {
+    requireRole(authUser, 'SUPER_ADMIN');
+    const id = decodeURIComponent(tplItemMatch[1]);
+    const templates = getStoreTemplates();
+    const idx = templates.findIndex((t) => t.id === id);
+    if (idx === -1) throw new StaticApiError(404, 'Template not found.');
+    templates.splice(idx, 1);
+    store.leadPipelineStages = getStoreStages().map((s) =>
+      s.defaultTemplateId === id ? { ...s, defaultTemplateId: null } : s
+    );
+    saveStore(store);
+    return { ok: true, deletedId: id } as T;
+  }
+
+  if (method === 'POST' && apiPath === '/leads/templates/ai-generate') {
+    requireRole(authUser, 'SUPER_ADMIN');
+    throw new StaticApiError(
+      503,
+      'Gemini AI template builder requires the live Node server with GEMINI_API_KEY configured.'
+    );
   }
 
   // SaaS Super Admin Control Plane endpoints

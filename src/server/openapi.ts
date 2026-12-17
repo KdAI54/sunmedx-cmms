@@ -89,17 +89,37 @@ export const openApiSpec = {
     },
     '/demo-requests': {
       post: { summary: 'Submit landing page Book a Demo & Contact inquiry (public, rate-limited)', security: [], responses: { '201': { description: 'Lead reference confirmation' } } },
-      get: { summary: 'List SaaS purchase leads (SUPER_ADMIN only)', responses: { '200': { description: 'Leads list & summary' } } },
+      get: { summary: 'List Leads & Funnel inquiries with stage counts (SUPER_ADMIN only)', responses: { '200': { description: 'Leads list & funnel summary' } } },
+    },
+    '/demo-requests/bulk-delete': {
+      post: { summary: 'Bulk delete unwanted leads (SUPER_ADMIN only)', responses: { '200': { description: 'Deleted count confirmation' } } },
     },
     '/demo-requests/{id}': {
       get: { summary: 'Get lead profile and follow-up timeline notes (SUPER_ADMIN only)', responses: { '200': { description: 'Lead detail & notes' } } },
-      patch: { summary: 'Update lead pipeline status or assigned owner (SUPER_ADMIN only)', responses: { '200': { description: 'Updated lead' } } },
+      patch: { summary: 'Update lead pipeline stage or assigned owner (SUPER_ADMIN only)', responses: { '200': { description: 'Updated lead' } } },
+      delete: { summary: 'Delete an unwanted lead and clean up associated notes/demo user (SUPER_ADMIN only)', responses: { '200': { description: 'Deletion confirmation' } } },
     },
     '/demo-requests/{id}/notes': {
       post: { summary: 'Add timestamped follow-up note to lead timeline (SUPER_ADMIN only)', responses: { '201': { description: 'Created follow-up note' } } },
     },
     '/demo-requests/{id}/resend-alert': {
       post: { summary: 'Retry instant email alert dispatch for an inbound lead (SUPER_ADMIN only)', responses: { '200': { description: 'Updated alert delivery state' } } },
+    },
+    '/demo-requests/{id}/resend-credentials': {
+      post: { summary: 'Issue and resend fresh 24-hour demo login credentials to a lead (SUPER_ADMIN only)', responses: { '200': { description: 'Fresh demo credentials & dispatch status' } } },
+    },
+    '/demo-requests/{id}/send-template': {
+      post: { summary: 'Render and send a pipeline stage email template to a lead (SUPER_ADMIN only)', responses: { '200': { description: 'Email dispatch status & timeline' } } },
+    },
+    '/leads/pipeline-config': {
+      get: { summary: 'Fetch Leads & Funnel stage activity toggles and email template library (SUPER_ADMIN only)', responses: { '200': { description: 'Stage configs & templates' } } },
+      put: { summary: 'Update pipeline stage activity toggles and default templates (SUPER_ADMIN only)', responses: { '200': { description: 'Saved stage configs' } } },
+    },
+    '/leads/templates': {
+      post: { summary: 'Create and store a lead email template in the library (SUPER_ADMIN only)', responses: { '201': { description: 'Created template' } } },
+    },
+    '/leads/templates/ai-generate': {
+      post: { summary: 'Generate a pipeline stage email template draft using Gemini AI (SUPER_ADMIN only)', responses: { '200': { description: 'AI-generated template draft' } } },
     },
     '/branding/resolve': {
       get: { summary: 'Resolve white-label branding by custom domain', security: [], responses: { '200': { description: 'Tenant branding payload' } } },
@@ -111,7 +131,7 @@ export const openApiSpec = {
       post: { summary: 'Provision new white-label SaaS hospital client (SUPER_ADMIN only)', responses: { '201': { description: 'Created SaaS client' } } },
     },
     '/platform/leads/{id}/convert': {
-      post: { summary: 'Convert inbound purchase lead into a white-label SaaS client tenant', responses: { '201': { description: 'Converted client & updated lead' } } },
+      post: { summary: 'Convert funnel lead into a white-label SaaS client tenant', responses: { '201': { description: 'Converted client & updated lead' } } },
     },
     '/platform/clients/{id}/branding': {
       put: { summary: 'Update white-label brand name, logo, colors, and custom domain', responses: { '200': { description: 'Updated branding' } } },

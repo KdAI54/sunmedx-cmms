@@ -253,7 +253,7 @@ const AppAccessDenied: React.FC<{ onReturn: () => void }> = ({ onReturn }) => (
   <div className="mx-auto max-w-lg rounded-xl border border-rose-200 bg-white p-8 text-center dark:border-rose-900 dark:bg-[#141836]">
     <h1 className="font-display text-lg font-bold text-[#D9232E]">Restricted SaaS Control Plane</h1>
     <p className="mt-2 text-xs text-slate-600 dark:text-slate-300">
-      SaaS purchase leads, client billing, and multi-tenant white-label controls are strictly
+      SaaS leads &amp; funnel, client billing, and multi-tenant white-label controls are strictly
       restricted to Platform Super Administrators.
     </p>
     <button

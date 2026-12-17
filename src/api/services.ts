@@ -325,6 +325,97 @@ export async function sendDemoCredentialsEmailEnv(
   );
 }
 
+export interface LeadTemplateEmailPayload {
+  toEmail: string;
+  toName: string;
+  organization: string;
+  stageLabel: string;
+  subject: string;
+  preheader?: string;
+  body: string;
+  ctaLabel?: string;
+  ctaUrl?: string;
+  accentColor?: string;
+}
+
+export async function sendLeadTemplateEmailEnv(
+  payload: LeadTemplateEmailPayload,
+  env: RuntimeEnv
+): Promise<LeadEmailResult> {
+  if (!payload.toEmail || !payload.toEmail.includes('@')) {
+    return { status: 'FAILED', error: 'Recipient email address is invalid.' };
+  }
+
+  const safeAccent =
+    payload.accentColor && /^#[0-9A-Fa-f]{6}$/.test(payload.accentColor)
+      ? payload.accentColor
+      : '#211D70';
+  const safeCtaUrl =
+    payload.ctaUrl && /^https?:\/\//i.test(payload.ctaUrl.trim())
+      ? payload.ctaUrl.trim()
+      : (env.APP_URL && /^https?:\/\//i.test(env.APP_URL.trim())
+          ? `${env.APP_URL.trim().replace(/\/+$/, '')}/login`
+          : 'https://demo.sunmedx.sbs/login');
+
+  const paragraphsHtml = payload.body
+    .split(/\n{2,}/)
+    .map((p) => p.trim())
+    .filter(Boolean)
+    .map(
+      (p) =>
+        `<p style="margin:0 0 14px;line-height:1.65;color:#1A1759;">${escapeHtml(p).replace(/\n/g, '<br />')}</p>`
+    )
+    .join('');
+
+  const html = `<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>${escapeHtml(payload.subject)}</title></head>
+<body style="margin:0;padding:16px;background:#F7F8FC;">
+  <div style="font-family:'Segoe UI',Arial,sans-serif;max-width:600px;margin:0 auto;border:1px solid #E1E3EA;border-radius:10px;overflow:hidden;background:#FFFFFF;color:#1A1759;">
+    <div style="background:${escapeHtml(safeAccent)};padding:18px 24px;color:#FFFFFF;">
+      <p style="margin:0;font-size:11px;letter-spacing:0.12em;text-transform:uppercase;color:#FBBF24;font-weight:700;">SunMedX · ${escapeHtml(payload.stageLabel)}</p>
+      <h2 style="margin:6px 0 0;font-size:19px;">${escapeHtml(payload.organization)}</h2>
+    </div>
+    <div style="padding:22px 24px;font-size:14px;">
+      ${
+        payload.preheader
+          ? `<p style="margin:0 0 16px;padding:10px 12px;background:#F7F8FC;border:1px solid #E1E3EA;border-radius:6px;font-size:12px;color:#475569;">${escapeHtml(payload.preheader)}</p>`
+          : ''
+      }
+      ${paragraphsHtml}
+      ${
+        payload.ctaLabel?.trim()
+          ? `<div style="margin-top:20px;">
+               <a href="${escapeHtml(safeCtaUrl)}" style="display:inline-block;background:#D9232E;color:#FFFFFF;text-decoration:none;padding:10px 20px;border-radius:6px;font-size:13px;font-weight:600;">${escapeHtml(payload.ctaLabel.trim())}</a>
+             </div>`
+          : ''
+      }
+      <p style="margin:22px 0 0;padding-top:14px;border-top:1px solid #E1E3EA;font-size:12px;color:#64748B;">SunMedX Biomedical Engineering CMMS · Clinical Asset Governance &amp; NABH Readiness</p>
+    </div>
+  </div>
+</body>
+</html>`;
+
+  const text = [
+    payload.preheader ? payload.preheader : '',
+    payload.body,
+    payload.ctaLabel?.trim() ? `${payload.ctaLabel.trim()}: ${safeCtaUrl}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+
+  return dispatchTransactionalEmailEnv(
+    {
+      toEmail: payload.toEmail,
+      toName: payload.toName,
+      subject: payload.subject,
+      html,
+      text,
+    },
+    env
+  );
+}
+
 export function isRazorpayConfiguredEnv(env: RuntimeEnv): boolean {
   return Boolean(env.RAZORPAY_KEY_ID?.trim() && env.RAZORPAY_KEY_SECRET?.trim());
 }

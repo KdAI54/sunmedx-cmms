@@ -312,6 +312,22 @@ CREATE TABLE IF NOT EXISTS demo_request_notes (
   created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS lead_email_templates (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  stage TEXT NOT NULL,
+  tone TEXT NOT NULL DEFAULT 'Consultative',
+  subject TEXT NOT NULL,
+  preheader TEXT NOT NULL DEFAULT '',
+  body TEXT NOT NULL,
+  cta_label TEXT NOT NULL DEFAULT '',
+  accent_color TEXT NOT NULL DEFAULT '#211D70',
+  is_default INTEGER NOT NULL DEFAULT 0,
+  ai_generated INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS subscription_plans (
   id TEXT PRIMARY KEY,
   code TEXT NOT NULL UNIQUE,
@@ -568,6 +584,21 @@ async function ensureCallLogsTableAndSeedD1(db: D1Database): Promise<void> {
       key TEXT PRIMARY KEY,
       count INTEGER NOT NULL,
       reset_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS lead_email_templates (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      stage TEXT NOT NULL,
+      tone TEXT NOT NULL DEFAULT 'Consultative',
+      subject TEXT NOT NULL,
+      preheader TEXT NOT NULL DEFAULT '',
+      body TEXT NOT NULL,
+      cta_label TEXT NOT NULL DEFAULT '',
+      accent_color TEXT NOT NULL DEFAULT '#211D70',
+      is_default INTEGER NOT NULL DEFAULT 0,
+      ai_generated INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
     );
     ${CALL_LOGS_D1_SQL}
   `);

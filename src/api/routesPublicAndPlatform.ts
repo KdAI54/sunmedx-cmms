@@ -1,3 +1,4 @@
+import { GoogleGenAI } from '@google/genai';
 import { Hono } from 'hono';
 import { openApiSpec } from '../server/openapi.ts';
 import { ensureD1Bootstrap, initializeD1Database } from '../db/initSql.ts';
@@ -6,7 +7,9 @@ import type {
   AuthUserTenantBranding,
   CmmsModuleKey,
   EmailAlertStatus,
+  LeadPipelineStageConfig,
   LeadStatus,
+  LeadTemplateTone,
   PaymentGatewayMode,
   PaymentGatewayProvider,
   SaasClientStatus,
@@ -25,6 +28,10 @@ import {
   verifyStripeSignaturePortable,
 } from './crypto.ts';
 import {
+  ALLOWED_TEMPLATE_TONES,
+  renderLeadTemplateText,
+} from './leadTemplates.ts';
+import {
   ALL_MODULE_KEYS,
   ALLOWED_CLIENT_ROLES,
   ALLOWED_CLIENT_STATUSES,
@@ -37,15 +44,19 @@ import {
   ALLOWED_LEAD_STATUSES,
   ALLOWED_MODULE_SET,
   decodeBase64ToBytes,
+  ensureLeadTemplatesSeedAsync,
   getGatewayConfigAsync,
+  getLeadPipelineStagesAsync,
   getLeadTimelineAsync,
   isValidLogoUrl,
   mapClientRow,
   mapInvoiceRow,
   mapLeadRow,
+  mapLeadTemplateRow,
   mapPlanRow,
   maybeOffloadDataUrlToStore,
   safeParseJsonArray,
+  saveLeadPipelineStagesAsync,
   slugifyBrand,
 } from './mappers.ts';
 import {
@@ -65,6 +76,7 @@ import {
   isOutboundMailConfiguredEnv,
   sendDemoCredentialsEmailEnv,
   sendLeadAlertEmailEnv,
+  sendLeadTemplateEmailEnv,
 } from './services.ts';
 import type { ApiContextVars, DbClient } from './types.ts';
 
@@ -891,7 +903,7 @@ export function registerPublicAndPlatformRoutes(
     }
 
     query += ` ORDER BY d.created_at DESC LIMIT 200`;
-    const [rows, totals] = await Promise.all([
+    const [rows, totals, stageRows] = await Promise.all([
       db.all<Record<string, unknown>>(query, params),
       db.get<{
         total: number;
@@ -906,8 +918,24 @@ export function registerPublicAndPlatformRoutes(
            SUM(CASE WHEN email_status = 'SENT' THEN 1 ELSE 0 END) as emailsSentCount
          FROM demo_requests`
       ),
+      db.all<{ status: LeadStatus; cnt: number }>(
+        `SELECT status, COUNT(*) as cnt FROM demo_requests GROUP BY status`
+      ),
     ]);
     const items = rows.map(mapLeadRow);
+    const stageCounts: Record<LeadStatus, number> = {
+      NEW: 0,
+      CONTACTED: 0,
+      QUALIFIED: 0,
+      DEMO_SCHEDULED: 0,
+      CLOSED_WON: 0,
+      ARCHIVED: 0,
+    };
+    for (const sr of stageRows) {
+      if (sr.status in stageCounts) {
+        stageCounts[sr.status] = Number(sr.cnt ?? 0);
+      }
+    }
 
     return c.json({
       items,
@@ -917,12 +945,48 @@ export function registerPublicAndPlatformRoutes(
         qualifiedOrScheduledCount: totals?.qualifiedOrScheduledCount ?? 0,
         emailsSentCount: totals?.emailsSentCount ?? 0,
         emailConfigured: isLeadEmailConfiguredEnv(env),
+        outboundMailConfigured: isOutboundMailConfiguredEnv(env),
+        stageCounts,
       },
     });
   });
 
+  // Bulk delete unwanted leads
+  api.post('/demo-requests/bulk-delete', requireAuthMiddleware, requireRoleMiddleware('SUPER_ADMIN'), async (c) => {
+    const db = c.get('db');
+    const body = (await c.req.json().catch(() => ({}))) as { ids?: unknown };
+    const rawIds = Array.isArray(body.ids) ? body.ids : [];
+    const cleanIds = rawIds
+      .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+      .map((v) => v.trim())
+      .slice(0, 100);
+    if (cleanIds.length === 0) {
+      return c.json({ error: 'Select at least one lead to delete.' }, 400);
+    }
+
+    let deletedCount = 0;
+    for (const leadId of cleanIds) {
+      const existing = await db.get<{ id: string; demo_account_email: string }>(
+        `SELECT id, demo_account_email FROM demo_requests WHERE id = ?`,
+        [leadId]
+      );
+      if (!existing) continue;
+      await db.run(`DELETE FROM demo_request_notes WHERE demo_request_id = ?`, [leadId]);
+      await db.run(`DELETE FROM notifications WHERE entity_type = 'demo_request' AND entity_id = ?`, [leadId]);
+      await db.run(`UPDATE saas_clients SET converted_from_lead_id = '' WHERE converted_from_lead_id = ?`, [leadId]);
+      if (existing.demo_account_email) {
+        await db.run(`DELETE FROM users WHERE email = ? AND is_demo = 1`, [existing.demo_account_email]);
+      }
+      const res = await db.run(`DELETE FROM demo_requests WHERE id = ?`, [leadId]);
+      if (res.changes > 0) deletedCount += 1;
+    }
+
+    return c.json({ ok: true, deletedCount });
+  });
+
   api.get('/demo-requests/:id', requireAuthMiddleware, requireRoleMiddleware('SUPER_ADMIN'), async (c) => {
     const db = c.get('db');
+    const env = c.get('env');
     const id = c.req.param('id') || '';
     const [row, timeline] = await Promise.all([
       db.get<Record<string, unknown>>(
@@ -939,12 +1003,14 @@ export function registerPublicAndPlatformRoutes(
     return c.json({
       lead: mapLeadRow(row),
       timeline,
-      emailConfigured: isLeadEmailConfiguredEnv(c.get('env')),
+      emailConfigured: isLeadEmailConfiguredEnv(env),
+      outboundMailConfigured: isOutboundMailConfiguredEnv(env),
     });
   });
 
   api.patch('/demo-requests/:id', requireAuthMiddleware, requireRoleMiddleware('SUPER_ADMIN'), async (c) => {
     const db = c.get('db');
+    const env = c.get('env');
     const id = c.req.param('id') || '';
     const existing = await db.get<Record<string, unknown>>(`SELECT * FROM demo_requests WHERE id = ?`, [id]);
     if (!existing) {
@@ -952,9 +1018,23 @@ export function registerPublicAndPlatformRoutes(
     }
 
     const body = (await c.req.json().catch(() => ({}))) as { status?: string; assignedTo?: string };
-    const nextStatus = body.status !== undefined ? body.status.trim() : String(existing.status || 'NEW');
-    if (!ALLOWED_LEAD_STATUSES.has(nextStatus as LeadStatus)) {
+    const nextStatus = (
+      body.status !== undefined ? body.status.trim() : String(existing.status || 'NEW')
+    ) as LeadStatus;
+    if (!ALLOWED_LEAD_STATUSES.has(nextStatus)) {
       return c.json({ error: 'Invalid lead pipeline status.' }, 400);
+    }
+
+    const prevStatus = String(existing.status || 'NEW') as LeadStatus;
+    const stages = await getLeadPipelineStagesAsync(db);
+    const targetStageCfg = stages.find((s) => s.stage === nextStatus);
+    if (nextStatus !== prevStatus && targetStageCfg && !targetStageCfg.active) {
+      return c.json(
+        {
+          error: `Pipeline stage "${targetStageCfg.label}" is currently deactivated. Enable its toggle in Stage Controls first.`,
+        },
+        400
+      );
     }
 
     const nextAssigned =
@@ -970,7 +1050,6 @@ export function registerPublicAndPlatformRoutes(
       id,
     ]);
 
-    const prevStatus = String(existing.status || 'NEW');
     const prevAssigned = String(existing.assigned_to || '');
     const user = c.get('user');
     const authorName = user?.name || 'Administrator';
@@ -989,6 +1068,68 @@ export function registerPublicAndPlatformRoutes(
           nowIso,
         ]
       );
+
+      // Optional stage automation: send stage default template when autoSendTemplate is toggled ON
+      if (targetStageCfg?.autoSendTemplate && isOutboundMailConfiguredEnv(env)) {
+        await ensureLeadTemplatesSeedAsync(db);
+        const tplRow = targetStageCfg.defaultTemplateId
+          ? await db.get<Record<string, unknown>>(`SELECT * FROM lead_email_templates WHERE id = ?`, [
+              targetStageCfg.defaultTemplateId,
+            ])
+          : await db.get<Record<string, unknown>>(
+              `SELECT * FROM lead_email_templates WHERE stage = ? ORDER BY is_default DESC, updated_at DESC LIMIT 1`,
+              [nextStatus]
+            );
+        if (tplRow) {
+          const tpl = mapLeadTemplateRow(tplRow);
+          const mappedLead = mapLeadRow(existing);
+          const baseLoginUrl =
+            env.APP_URL && /^https?:\/\//i.test(env.APP_URL.trim())
+              ? `${env.APP_URL.trim().replace(/\/+$/, '')}/login`
+              : 'https://demo.sunmedx.sbs/login';
+          const renderedSubject = renderLeadTemplateText(tpl.subject, mappedLead, {
+            demoUrl: baseLoginUrl,
+            senderName: authorName,
+          });
+          const renderedPreheader = renderLeadTemplateText(tpl.preheader, mappedLead, {
+            demoUrl: baseLoginUrl,
+            senderName: authorName,
+          });
+          const renderedBody = renderLeadTemplateText(tpl.body, mappedLead, {
+            demoUrl: baseLoginUrl,
+            senderName: authorName,
+          });
+          const sendRes = await sendLeadTemplateEmailEnv(
+            {
+              toEmail: mappedLead.workEmail,
+              toName: mappedLead.fullName,
+              organization: mappedLead.organization,
+              stageLabel: targetStageCfg.label,
+              subject: renderedSubject,
+              preheader: renderedPreheader,
+              body: renderedBody,
+              ctaLabel: tpl.ctaLabel,
+              ctaUrl: baseLoginUrl,
+              accentColor: tpl.accentColor,
+            },
+            env
+          );
+          await db.run(
+            `INSERT INTO demo_request_notes (id, demo_request_id, author_name, author_role, note_type, body, created_at)
+             VALUES (?, ?, ?, ?, 'TEMPLATE_SENT', ?, ?)`,
+            [
+              randomId('dnote', 8),
+              id,
+              authorName,
+              authorRole,
+              sendRes.status === 'SENT'
+                ? `Auto-sent "${tpl.name}" template (${targetStageCfg.label}) to ${mappedLead.workEmail}.`
+                : `Stage automation "${tpl.name}" attempt status: ${sendRes.status}${sendRes.error ? ` (${sendRes.error})` : ''}`,
+              new Date().toISOString(),
+            ]
+          );
+        }
+      }
     }
 
     if (nextAssigned !== prevAssigned) {
@@ -1016,8 +1157,31 @@ export function registerPublicAndPlatformRoutes(
     return c.json({
       lead: mapLeadRow(updated!),
       timeline: await getLeadTimelineAsync(db, id),
-      emailConfigured: isLeadEmailConfiguredEnv(c.get('env')),
+      emailConfigured: isLeadEmailConfiguredEnv(env),
+      outboundMailConfigured: isOutboundMailConfiguredEnv(env),
     });
+  });
+
+  api.delete('/demo-requests/:id', requireAuthMiddleware, requireRoleMiddleware('SUPER_ADMIN'), async (c) => {
+    const db = c.get('db');
+    const id = c.req.param('id') || '';
+    const existing = await db.get<{ id: string; demo_account_email: string }>(
+      `SELECT id, demo_account_email FROM demo_requests WHERE id = ?`,
+      [id]
+    );
+    if (!existing) {
+      return c.json({ error: 'Lead record not found.' }, 404);
+    }
+
+    await db.run(`DELETE FROM demo_request_notes WHERE demo_request_id = ?`, [id]);
+    await db.run(`DELETE FROM notifications WHERE entity_type = 'demo_request' AND entity_id = ?`, [id]);
+    await db.run(`UPDATE saas_clients SET converted_from_lead_id = '' WHERE converted_from_lead_id = ?`, [id]);
+    if (existing.demo_account_email) {
+      await db.run(`DELETE FROM users WHERE email = ? AND is_demo = 1`, [existing.demo_account_email]);
+    }
+    await db.run(`DELETE FROM demo_requests WHERE id = ?`, [id]);
+
+    return c.json({ ok: true, deletedId: id });
   });
 
   api.post('/demo-requests/:id/notes', requireAuthMiddleware, requireRoleMiddleware('SUPER_ADMIN'), async (c) => {
@@ -1127,7 +1291,646 @@ export function registerPublicAndPlatformRoutes(
         lead: mapLeadRow(updated!),
         timeline: await getLeadTimelineAsync(db, id),
         emailConfigured: isLeadEmailConfiguredEnv(env),
+        outboundMailConfigured: isOutboundMailConfiguredEnv(env),
       });
+    }
+  );
+
+  // Resend fresh 24-hour demo credentials to a lead
+  api.post(
+    '/demo-requests/:id/resend-credentials',
+    requireAuthMiddleware,
+    requireRoleMiddleware('SUPER_ADMIN'),
+    async (c) => {
+      const db = c.get('db');
+      const env = c.get('env');
+      const id = c.req.param('id') || '';
+      const row = await db.get<Record<string, unknown>>(`SELECT * FROM demo_requests WHERE id = ?`, [id]);
+      if (!row) {
+        return c.json({ error: 'Lead record not found.' }, 404);
+      }
+
+      const lead = mapLeadRow(row);
+      const demoRole: UserRole =
+        lead.role === 'BIOMEDICAL_ENGINEER'
+          ? 'BME_TECHNICIAN'
+          : lead.role === 'VENDOR_PARTNER'
+          ? 'VENDOR'
+          : lead.role === 'BME_HEAD'
+          ? 'BME_HEAD'
+          : 'HOSPITAL_ADMIN';
+
+      let demoDomain = 'demo.sunmedx.sbs';
+      if (env.APP_URL && /^https?:\/\//i.test(env.APP_URL.trim())) {
+        try {
+          const parsedHost = new URL(env.APP_URL.trim()).hostname.toLowerCase();
+          if (parsedHost && parsedHost.includes('.') && !/^(localhost|127\.0\.0\.1)$/i.test(parsedHost)) {
+            demoDomain = parsedHost;
+          }
+        } catch {
+          // Keep default demo.sunmedx.sbs
+        }
+      }
+
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const expiresAt = new Date(nowMs + 24 * 60 * 60 * 1000).toISOString();
+      const demoPassword = generateDemoPassword();
+      const demoHash = await hashPasswordPortable(demoPassword);
+
+      let demoEmail = String(row.demo_account_email || '').trim();
+      const existingDemoUser = demoEmail
+        ? await db.get<{ id: string }>(`SELECT id FROM users WHERE email = ? AND is_demo = 1`, [demoEmail])
+        : undefined;
+
+      if (existingDemoUser && demoEmail) {
+        await db.run(
+          `UPDATE users SET password_hash = ?, role = ?, active = 1, expires_at = ? WHERE id = ?`,
+          [demoHash, demoRole, expiresAt, existingDemoUser.id]
+        );
+      } else {
+        demoEmail = `demo-${id.replace(/^demo-/, '')}-${randomHex(2)}@${demoDomain}`;
+        const demoUserId = randomId('usr-demo', 8);
+        await db.run(
+          `INSERT INTO users (id, email, name, role, password_hash, department_id, vendor_id, active, is_demo, expires_at, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?)`,
+          [
+            demoUserId,
+            demoEmail,
+            `${lead.fullName} (Demo Visitor)`,
+            demoRole,
+            demoHash,
+            demoRole === 'BME_TECHNICIAN' ? 'dept-icu' : null,
+            demoRole === 'VENDOR' ? 'vend-01' : null,
+            expiresAt,
+            nowIso,
+          ]
+        );
+        await db.run(`UPDATE demo_requests SET demo_account_email = ?, updated_at = ? WHERE id = ?`, [
+          demoEmail,
+          nowIso,
+          id,
+        ]);
+      }
+
+      const baseAppUrl =
+        env.APP_URL && /^https?:\/\//i.test(env.APP_URL.trim())
+          ? env.APP_URL.trim().replace(/\/+$/, '')
+          : 'https://demo.sunmedx.sbs';
+
+      const mailRes = await sendDemoCredentialsEmailEnv(
+        {
+          fullName: lead.fullName,
+          workEmail: lead.workEmail,
+          organization: lead.organization,
+          demoEmail,
+          demoPassword,
+          role: demoRole,
+          expiresAt,
+          loginUrl: `${baseAppUrl}/login`,
+        },
+        env
+      );
+
+      const user = c.get('user');
+      await db.run(
+        `INSERT INTO demo_request_notes (id, demo_request_id, author_name, author_role, note_type, body, created_at)
+         VALUES (?, ?, ?, ?, 'EMAIL_CREDENTIALS', ?, ?)`,
+        [
+          randomId('dnote', 8),
+          id,
+          user?.name || 'Administrator',
+          user?.role || 'SUPER_ADMIN',
+          mailRes.status === 'SENT'
+            ? `Re-sent fresh 24-hour demo credentials (${demoEmail}) to ${lead.workEmail}.`
+            : `Issued fresh 24-hour demo credentials (${demoEmail}); email status: ${mailRes.status}${mailRes.error ? ` (${mailRes.error})` : ''}`,
+          new Date().toISOString(),
+        ]
+      );
+
+      const updated = await db.get<Record<string, unknown>>(
+        `SELECT d.*,
+          (SELECT COUNT(*) FROM demo_request_notes n WHERE n.demo_request_id = d.id) as note_count
+         FROM demo_requests d WHERE d.id = ?`,
+        [id]
+      );
+
+      return c.json({
+        lead: mapLeadRow(updated!),
+        timeline: await getLeadTimelineAsync(db, id),
+        emailConfigured: isLeadEmailConfiguredEnv(env),
+        outboundMailConfigured: isOutboundMailConfiguredEnv(env),
+        demoCredentials: {
+          email: demoEmail,
+          password: demoPassword,
+          role: demoRole,
+          expiresAt,
+          emailDispatched: mailRes.status === 'SENT',
+        },
+      });
+    }
+  );
+
+  // Send a pipeline stage email template directly to a lead
+  api.post(
+    '/demo-requests/:id/send-template',
+    requireAuthMiddleware,
+    requireRoleMiddleware('SUPER_ADMIN'),
+    async (c) => {
+      const db = c.get('db');
+      const env = c.get('env');
+      const id = c.req.param('id') || '';
+      const row = await db.get<Record<string, unknown>>(`SELECT * FROM demo_requests WHERE id = ?`, [id]);
+      if (!row) {
+        return c.json({ error: 'Lead record not found.' }, 404);
+      }
+
+      const lead = mapLeadRow(row);
+      const body = (await c.req.json().catch(() => ({}))) as {
+        templateId?: string;
+        subject?: string;
+        preheader?: string;
+        body?: string;
+        ctaLabel?: string;
+        accentColor?: string;
+      };
+
+      await ensureLeadTemplatesSeedAsync(db);
+      const tplRow = body.templateId
+        ? await db.get<Record<string, unknown>>(`SELECT * FROM lead_email_templates WHERE id = ?`, [
+            body.templateId,
+          ])
+        : await db.get<Record<string, unknown>>(
+            `SELECT * FROM lead_email_templates WHERE stage = ? ORDER BY is_default DESC, updated_at DESC LIMIT 1`,
+            [lead.status]
+          );
+      const tpl = tplRow ? mapLeadTemplateRow(tplRow) : null;
+
+      const user = c.get('user');
+      const senderName = user?.name || 'SunMedX Clinical Engineering Team';
+      const baseLoginUrl =
+        env.APP_URL && /^https?:\/\//i.test(env.APP_URL.trim())
+          ? `${env.APP_URL.trim().replace(/\/+$/, '')}/login`
+          : 'https://demo.sunmedx.sbs/login';
+
+      const rawSubject =
+        typeof body.subject === 'string' && body.subject.trim()
+          ? body.subject.trim().slice(0, 220)
+          : tpl?.subject || `SunMedX Update for {{organization}}`;
+      const rawPreheader =
+        typeof body.preheader === 'string'
+          ? body.preheader.trim().slice(0, 240)
+          : tpl?.preheader || '';
+      const rawBody =
+        typeof body.body === 'string' && body.body.trim()
+          ? body.body.trim().slice(0, 8000)
+          : tpl?.body || '';
+      const rawCta =
+        typeof body.ctaLabel === 'string'
+          ? body.ctaLabel.trim().slice(0, 80)
+          : tpl?.ctaLabel || '';
+      const accentColor =
+        typeof body.accentColor === 'string' && /^#[0-9A-Fa-f]{6}$/.test(body.accentColor)
+          ? body.accentColor
+          : tpl?.accentColor || '#211D70';
+
+      if (!rawBody) {
+        return c.json({ error: 'Template email body is required.' }, 400);
+      }
+
+      const renderedSubject = renderLeadTemplateText(rawSubject, lead, {
+        demoUrl: baseLoginUrl,
+        senderName,
+      });
+      const renderedPreheader = renderLeadTemplateText(rawPreheader, lead, {
+        demoUrl: baseLoginUrl,
+        senderName,
+      });
+      const renderedBody = renderLeadTemplateText(rawBody, lead, {
+        demoUrl: baseLoginUrl,
+        senderName,
+      });
+
+      const stages = await getLeadPipelineStagesAsync(db);
+      const stageCfg = stages.find((s) => s.stage === (tpl?.stage || lead.status));
+      const mailRes = await sendLeadTemplateEmailEnv(
+        {
+          toEmail: lead.workEmail,
+          toName: lead.fullName,
+          organization: lead.organization,
+          stageLabel: stageCfg?.label || lead.status.replace(/_/g, ' '),
+          subject: renderedSubject,
+          preheader: renderedPreheader,
+          body: renderedBody,
+          ctaLabel: rawCta,
+          ctaUrl: baseLoginUrl,
+          accentColor,
+        },
+        env
+      );
+
+      await db.run(
+        `INSERT INTO demo_request_notes (id, demo_request_id, author_name, author_role, note_type, body, created_at)
+         VALUES (?, ?, ?, ?, 'TEMPLATE_SENT', ?, ?)`,
+        [
+          randomId('dnote', 8),
+          id,
+          senderName,
+          user?.role || 'SUPER_ADMIN',
+          mailRes.status === 'SENT'
+            ? `Sent "${tpl?.name || renderedSubject}" (${stageCfg?.label || lead.status}) to ${lead.workEmail}.`
+            : `Template email "${tpl?.name || renderedSubject}" status: ${mailRes.status}${mailRes.error ? ` (${mailRes.error})` : ''}`,
+          new Date().toISOString(),
+        ]
+      );
+
+      const updated = await db.get<Record<string, unknown>>(
+        `SELECT d.*,
+          (SELECT COUNT(*) FROM demo_request_notes n WHERE n.demo_request_id = d.id) as note_count
+         FROM demo_requests d WHERE d.id = ?`,
+        [id]
+      );
+
+      return c.json({
+        lead: mapLeadRow(updated!),
+        timeline: await getLeadTimelineAsync(db, id),
+        emailConfigured: isLeadEmailConfiguredEnv(env),
+        outboundMailConfigured: isOutboundMailConfiguredEnv(env),
+        deliveryStatus: mailRes.status,
+        deliveryError: mailRes.error,
+      });
+    }
+  );
+
+  // Leads & Funnel Stage Toggles & Template Library (SUPER_ADMIN only)
+  api.get('/leads/pipeline-config', requireAuthMiddleware, requireRoleMiddleware('SUPER_ADMIN'), async (c) => {
+    const db = c.get('db');
+    const env = c.get('env');
+    await ensureLeadTemplatesSeedAsync(db);
+    const [stages, templateRows] = await Promise.all([
+      getLeadPipelineStagesAsync(db),
+      db.all<Record<string, unknown>>(
+        `SELECT * FROM lead_email_templates ORDER BY is_default DESC, updated_at DESC`
+      ),
+    ]);
+
+    return c.json({
+      stages,
+      templates: templateRows.map(mapLeadTemplateRow),
+      emailConfigured: isLeadEmailConfiguredEnv(env),
+      outboundMailConfigured: isOutboundMailConfiguredEnv(env),
+      aiConfigured: Boolean((env.GEMINI_API_KEY || process.env.GEMINI_API_KEY)?.trim()),
+    });
+  });
+
+  api.put('/leads/pipeline-config', requireAuthMiddleware, requireRoleMiddleware('SUPER_ADMIN'), async (c) => {
+    const db = c.get('db');
+    const body = (await c.req.json().catch(() => ({}))) as { stages?: LeadPipelineStageConfig[] };
+    if (!Array.isArray(body.stages) || body.stages.length === 0) {
+      return c.json({ error: 'Pipeline stages array is required.' }, 400);
+    }
+    const saved = await saveLeadPipelineStagesAsync(db, body.stages);
+    return c.json({ stages: saved });
+  });
+
+  api.post('/leads/templates', requireAuthMiddleware, requireRoleMiddleware('SUPER_ADMIN'), async (c) => {
+    const db = c.get('db');
+    const b = (await c.req.json().catch(() => ({}))) as {
+      name?: string;
+      stage?: LeadStatus;
+      tone?: LeadTemplateTone;
+      subject?: string;
+      preheader?: string;
+      body?: string;
+      ctaLabel?: string;
+      accentColor?: string;
+      isDefault?: boolean;
+      aiGenerated?: boolean;
+    };
+
+    const name = typeof b.name === 'string' ? b.name.trim() : '';
+    const stage = b.stage && ALLOWED_LEAD_STATUSES.has(b.stage) ? b.stage : null;
+    const tone: LeadTemplateTone =
+      b.tone && ALLOWED_TEMPLATE_TONES.has(b.tone) ? b.tone : 'Consultative';
+    const subject = typeof b.subject === 'string' ? b.subject.trim() : '';
+    const preheader = typeof b.preheader === 'string' ? b.preheader.trim().slice(0, 240) : '';
+    const bodyText = typeof b.body === 'string' ? b.body.trim() : '';
+    const ctaLabel = typeof b.ctaLabel === 'string' ? b.ctaLabel.trim().slice(0, 80) : '';
+    const accentColor =
+      typeof b.accentColor === 'string' && /^#[0-9A-Fa-f]{6}$/.test(b.accentColor)
+        ? b.accentColor
+        : '#211D70';
+
+    if (name.length < 2 || name.length > 100) {
+      return c.json({ error: 'Template name must be 2 to 100 characters.' }, 400);
+    }
+    if (!stage) {
+      return c.json({ error: 'Valid pipeline stage is required.' }, 400);
+    }
+    if (subject.length < 3 || subject.length > 220) {
+      return c.json({ error: 'Email subject must be 3 to 220 characters.' }, 400);
+    }
+    if (bodyText.length < 10 || bodyText.length > 8000) {
+      return c.json({ error: 'Email body must be 10 to 8,000 characters.' }, 400);
+    }
+
+    const id = randomId('ltpl', 8);
+    const nowIso = new Date().toISOString();
+    const isDefault = Boolean(b.isDefault);
+
+    if (isDefault) {
+      await db.run(`UPDATE lead_email_templates SET is_default = 0 WHERE stage = ?`, [stage]);
+    }
+
+    await db.run(
+      `INSERT INTO lead_email_templates (
+        id, name, stage, tone, subject, preheader, body, cta_label, accent_color, is_default, ai_generated, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        id,
+        name,
+        stage,
+        tone,
+        subject,
+        preheader,
+        bodyText,
+        ctaLabel,
+        accentColor,
+        isDefault ? 1 : 0,
+        b.aiGenerated ? 1 : 0,
+        nowIso,
+        nowIso,
+      ]
+    );
+
+    if (isDefault) {
+      const stages = await getLeadPipelineStagesAsync(db);
+      await saveLeadPipelineStagesAsync(
+        db,
+        stages.map((s) => (s.stage === stage ? { ...s, defaultTemplateId: id } : s))
+      );
+    }
+
+    const created = await db.get<Record<string, unknown>>(
+      `SELECT * FROM lead_email_templates WHERE id = ?`,
+      [id]
+    );
+    return c.json({ template: mapLeadTemplateRow(created!) }, 201);
+  });
+
+  api.put('/leads/templates/:id', requireAuthMiddleware, requireRoleMiddleware('SUPER_ADMIN'), async (c) => {
+    const db = c.get('db');
+    const id = c.req.param('id') || '';
+    const existing = await db.get<Record<string, unknown>>(
+      `SELECT * FROM lead_email_templates WHERE id = ?`,
+      [id]
+    );
+    if (!existing) {
+      return c.json({ error: 'Template not found.' }, 404);
+    }
+
+    const b = (await c.req.json().catch(() => ({}))) as {
+      name?: string;
+      stage?: LeadStatus;
+      tone?: LeadTemplateTone;
+      subject?: string;
+      preheader?: string;
+      body?: string;
+      ctaLabel?: string;
+      accentColor?: string;
+      isDefault?: boolean;
+    };
+
+    const name = typeof b.name === 'string' ? b.name.trim() : String(existing.name);
+    const stage = b.stage && ALLOWED_LEAD_STATUSES.has(b.stage) ? b.stage : (String(existing.stage) as LeadStatus);
+    const tone: LeadTemplateTone =
+      b.tone && ALLOWED_TEMPLATE_TONES.has(b.tone)
+        ? b.tone
+        : (String(existing.tone || 'Consultative') as LeadTemplateTone);
+    const subject = typeof b.subject === 'string' ? b.subject.trim() : String(existing.subject);
+    const preheader =
+      typeof b.preheader === 'string' ? b.preheader.trim().slice(0, 240) : String(existing.preheader || '');
+    const bodyText = typeof b.body === 'string' ? b.body.trim() : String(existing.body);
+    const ctaLabel =
+      typeof b.ctaLabel === 'string' ? b.ctaLabel.trim().slice(0, 80) : String(existing.cta_label || '');
+    const accentColor =
+      typeof b.accentColor === 'string' && /^#[0-9A-Fa-f]{6}$/.test(b.accentColor)
+        ? b.accentColor
+        : String(existing.accent_color || '#211D70');
+    const isDefault = b.isDefault !== undefined ? Boolean(b.isDefault) : Boolean(existing.is_default);
+
+    if (name.length < 2 || name.length > 100 || subject.length < 3 || subject.length > 220 || bodyText.length < 10) {
+      return c.json({ error: 'Invalid template name, subject, or body length.' }, 400);
+    }
+
+    if (isDefault) {
+      await db.run(`UPDATE lead_email_templates SET is_default = 0 WHERE stage = ?`, [stage]);
+      const stages = await getLeadPipelineStagesAsync(db);
+      await saveLeadPipelineStagesAsync(
+        db,
+        stages.map((s) => (s.stage === stage ? { ...s, defaultTemplateId: id } : s))
+      );
+    }
+
+    const nowIso = new Date().toISOString();
+    await db.run(
+      `UPDATE lead_email_templates
+       SET name = ?, stage = ?, tone = ?, subject = ?, preheader = ?, body = ?, cta_label = ?, accent_color = ?, is_default = ?, updated_at = ?
+       WHERE id = ?`,
+      [
+        name,
+        stage,
+        tone,
+        subject,
+        preheader,
+        bodyText,
+        ctaLabel,
+        accentColor,
+        isDefault ? 1 : 0,
+        nowIso,
+        id,
+      ]
+    );
+
+    const updated = await db.get<Record<string, unknown>>(
+      `SELECT * FROM lead_email_templates WHERE id = ?`,
+      [id]
+    );
+    return c.json({ template: mapLeadTemplateRow(updated!) });
+  });
+
+  api.delete('/leads/templates/:id', requireAuthMiddleware, requireRoleMiddleware('SUPER_ADMIN'), async (c) => {
+    const db = c.get('db');
+    const id = c.req.param('id') || '';
+    const existing = await db.get<{ id: string; stage: LeadStatus }>(
+      `SELECT id, stage FROM lead_email_templates WHERE id = ?`,
+      [id]
+    );
+    if (!existing) {
+      return c.json({ error: 'Template not found.' }, 404);
+    }
+
+    await db.run(`DELETE FROM lead_email_templates WHERE id = ?`, [id]);
+    const stages = await getLeadPipelineStagesAsync(db);
+    if (stages.some((s) => s.defaultTemplateId === id)) {
+      await saveLeadPipelineStagesAsync(
+        db,
+        stages.map((s) => (s.defaultTemplateId === id ? { ...s, defaultTemplateId: null } : s))
+      );
+    }
+    return c.json({ ok: true, deletedId: id });
+  });
+
+  api.post(
+    '/leads/templates/ai-generate',
+    requireAuthMiddleware,
+    requireRoleMiddleware('SUPER_ADMIN'),
+    async (c) => {
+      const env = c.get('env');
+      const apiKey = (env.GEMINI_API_KEY || process.env.GEMINI_API_KEY)?.trim();
+      if (!apiKey) {
+        return c.json(
+          {
+            error:
+              'Gemini AI template builder requires GEMINI_API_KEY to be configured in Settings > Secrets.',
+          },
+          503
+        );
+      }
+
+      const b = (await c.req.json().catch(() => ({}))) as {
+        stage?: LeadStatus;
+        tone?: LeadTemplateTone;
+        focusPrompt?: string;
+        hospitalContext?: string;
+      };
+
+      const stage = b.stage && ALLOWED_LEAD_STATUSES.has(b.stage) ? b.stage : 'NEW';
+      const tone: LeadTemplateTone =
+        b.tone && ALLOWED_TEMPLATE_TONES.has(b.tone) ? b.tone : 'Consultative';
+      const focusPrompt = typeof b.focusPrompt === 'string' ? b.focusPrompt.trim().slice(0, 600) : '';
+      const hospitalContext =
+        typeof b.hospitalContext === 'string' ? b.hospitalContext.trim().slice(0, 200) : '';
+
+      const stageLabelMap: Record<LeadStatus, string> = {
+        NEW: 'New Inquiry',
+        CONTACTED: 'Initial Outreach / Contacted',
+        QUALIFIED: 'Qualified Hospital Prospect',
+        DEMO_SCHEDULED: 'Live Demo Scheduled',
+        CLOSED_WON: 'Closed Won / Onboarding Kickoff',
+        ARCHIVED: 'Archived / Re-engagement',
+      };
+
+      const ai = new GoogleGenAI({
+        apiKey,
+        httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+      });
+
+      try {
+        let interaction;
+        let lastErr: unknown = null;
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          try {
+            interaction = await ai.interactions.create({
+              model: 'gemini-4-hydrogen',
+              store: false,
+              generation_config: { thinking_level: 'low' },
+              system_instruction:
+                'You are a senior B2B healthcare SaaS copywriter for SunMedX (Hospital Biomedical Engineering CMMS covering Equipment Register, QR tags, Call Log & Complaint Register, Work Orders & 5-Why CAPA, Preventive Maintenance Checklists, NABL Calibration Lockouts, and NABH 6th Edition Evidence Pack PDF). Write crisp, concise, high-converting small email templates without hype or spammy phrases. Never invent NABH clause numbers. Use merge tags {{fullName}}, {{organization}}, {{role}}, {{fleetSize}}, {{referenceId}} naturally where helpful.',
+              input: [
+                `Generate a compact, polished email template for pipeline stage: ${stageLabelMap[stage]}.`,
+                `Tone: ${tone}.`,
+                hospitalContext ? `Target hospital context: ${hospitalContext}.` : '',
+                focusPrompt ? `Specific focus requested: ${focusPrompt}.` : '',
+                'Keep the email concise (90-140 words across 2-3 short paragraphs) so it reads beautifully in a small template card and email inbox.',
+              ]
+                .filter(Boolean)
+                .join('\n'),
+              response_format: {
+                type: 'text',
+                mime_type: 'application/json',
+                schema: {
+                  type: 'object',
+                  properties: {
+                    name: {
+                      type: 'string',
+                      description: 'Short 2-5 word template title for the library card.',
+                    },
+                    subject: {
+                      type: 'string',
+                      description: 'Clear email subject line with optional {{organization}} or {{fullName}}.',
+                    },
+                    preheader: {
+                      type: 'string',
+                      description: 'Single concise preview sentence under 110 characters.',
+                    },
+                    body: {
+                      type: 'string',
+                      description: 'Concise multi-paragraph email body (plain text with \\n\\n paragraph breaks).',
+                    },
+                    ctaLabel: {
+                      type: 'string',
+                      description: 'Short 2-4 word button label (e.g., Launch Live Sandbox).',
+                    },
+                  },
+                  required: ['name', 'subject', 'preheader', 'body', 'ctaLabel'],
+                },
+              },
+            });
+            lastErr = null;
+            break;
+          } catch (err) {
+            lastErr = err;
+            const msg = err instanceof Error ? err.message : String(err);
+            const isTransient = /\b(503|429|RESOURCE_EXHAUSTED|UNAVAILABLE|high demand)\b/i.test(msg);
+            if (!isTransient || attempt === 1) break;
+            await new Promise((r) => setTimeout(r, 900));
+          }
+        }
+        if (lastErr || !interaction) {
+          throw lastErr instanceof Error ? lastErr : new Error('Gemini AI generation failed.');
+        }
+
+        const rawJson = interaction.output_text?.trim() || '{}';
+        const parsed = JSON.parse(rawJson) as {
+          name?: string;
+          subject?: string;
+          preheader?: string;
+          body?: string;
+          ctaLabel?: string;
+        };
+
+        const accentByStage: Record<LeadStatus, string> = {
+          NEW: '#211D70',
+          CONTACTED: '#D97706',
+          QUALIFIED: '#7C3AED',
+          DEMO_SCHEDULED: '#1D9E75',
+          CLOSED_WON: '#0F766E',
+          ARCHIVED: '#475569',
+        };
+
+        return c.json({
+          draft: {
+            name: String(parsed.name || `${stageLabelMap[stage]} (${tone})`).slice(0, 100),
+            stage,
+            tone,
+            subject: String(parsed.subject || `SunMedX Update for {{organization}}`).slice(0, 220),
+            preheader: String(parsed.preheader || '').slice(0, 240),
+            body: String(parsed.body || '').slice(0, 8000),
+            ctaLabel: String(parsed.ctaLabel || 'Open SunMedX Portal').slice(0, 80),
+            accentColor: accentByStage[stage],
+            aiGenerated: true,
+          },
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Gemini AI generation failed.';
+        const statusCode = /\b503\b|high demand|UNAVAILABLE/i.test(msg)
+          ? 503
+          : /\b429\b|RESOURCE_EXHAUSTED/i.test(msg)
+          ? 429
+          : 502;
+        return c.json({ error: `AI template generation failed: ${msg.slice(0, 220)}` }, statusCode);
+      }
     }
   );
 

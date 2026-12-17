@@ -16,6 +16,7 @@ function readNodeRuntimeEnv(): RuntimeEnv {
     CORS_ALLOWED_ORIGINS: process.env.CORS_ALLOWED_ORIGINS,
     SESSION_SECRET: process.env.SESSION_SECRET,
     SUNMEDX_ADMIN_PASSCODE: process.env.SUNMEDX_ADMIN_PASSCODE,
+    GEMINI_API_KEY: process.env.GEMINI_API_KEY,
     BREVO_API_KEY: process.env.BREVO_API_KEY,
     RESEND_API_KEY: process.env.RESEND_API_KEY,
     LEAD_ALERT_TO_EMAIL: process.env.LEAD_ALERT_TO_EMAIL,

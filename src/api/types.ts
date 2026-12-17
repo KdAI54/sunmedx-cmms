@@ -64,6 +64,7 @@ export interface RuntimeEnv {
   CORS_ALLOWED_ORIGINS?: string;
   SESSION_SECRET?: string;
   SUNMEDX_ADMIN_PASSCODE?: string;
+  GEMINI_API_KEY?: string;
   BREVO_API_KEY?: string;
   RESEND_API_KEY?: string;
   LEAD_ALERT_TO_EMAIL?: string;
