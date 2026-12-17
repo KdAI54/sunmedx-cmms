@@ -609,6 +609,10 @@ async function ensureCallLogsTableAndSeedD1(db: D1Database): Promise<void> {
   if (userCols.length > 0 && !userCols.some((c) => c.name === 'expires_at')) {
     await client.run('ALTER TABLE users ADD COLUMN expires_at TEXT').catch(() => {});
   }
+  const demoCols = await client.all<{ name: string }>('PRAGMA table_info(demo_requests)').catch(() => []);
+  if (demoCols.length > 0 && !demoCols.some((c) => c.name === 'demo_account_email')) {
+    await client.run("ALTER TABLE demo_requests ADD COLUMN demo_account_email TEXT NOT NULL DEFAULT ''").catch(() => {});
+  }
 
   const existingAssets = await client.get<{ cnt: number }>('SELECT COUNT(*) as cnt FROM assets').catch(() => null);
   const existingCalls = await client.get<{ cnt: number }>('SELECT COUNT(*) as cnt FROM call_logs').catch(() => null);

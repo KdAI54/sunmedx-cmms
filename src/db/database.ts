@@ -11,7 +11,42 @@ if (!fs.existsSync(DATA_DIR)) {
 }
 const DB_PATH = path.join(DATA_DIR, 'sunmedx.sqlite');
 
-export const db = new DatabaseSync(DB_PATH);
+function removeCorruptSqliteFiles() {
+  for (const suffix of ['', '-wal', '-shm']) {
+    const filePath = `${DB_PATH}${suffix}`;
+    if (fs.existsSync(filePath)) {
+      try {
+        fs.unlinkSync(filePath);
+      } catch {
+        // Ignore cleanup failures
+      }
+    }
+  }
+}
+
+function openSqliteDb(): DatabaseSync {
+  const conn = new DatabaseSync(DB_PATH);
+  try {
+    conn.exec('PRAGMA journal_mode = DELETE; PRAGMA foreign_keys = ON;');
+    return conn;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/malformed|not a database|disk I\/O/i.test(msg)) {
+      try {
+        conn.close();
+      } catch {
+        // Ignore close failures
+      }
+      removeCorruptSqliteFiles();
+      const fresh = new DatabaseSync(DB_PATH);
+      fresh.exec('PRAGMA journal_mode = DELETE; PRAGMA foreign_keys = ON;');
+      return fresh;
+    }
+    throw err;
+  }
+}
+
+export let db = openSqliteDb();
 
 export function hashPassword(password: string, saltHex?: string): string {
   const salt = saltHex ?? crypto.randomBytes(16).toString('hex');
@@ -29,9 +64,9 @@ export function verifyPassword(password: string, storedHash: string): boolean {
   return crypto.timingSafeEqual(actualBuf, expectedBuf);
 }
 
-export function initSchemaAndSeed() {
+function runSchemaInitStatements() {
   db.exec(`
-    PRAGMA journal_mode = WAL;
+    PRAGMA journal_mode = DELETE;
     PRAGMA foreign_keys = ON;
 
     CREATE TABLE IF NOT EXISTS app_config (
@@ -1106,4 +1141,25 @@ export function initSchemaAndSeed() {
 
   ensureSaasSeedData();
   ensureCallLogSeedData();
+}
+
+export function initSchemaAndSeed() {
+  try {
+    runSchemaInitStatements();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/malformed|not a database|disk I\/O/i.test(msg)) {
+      console.warn('Recovering corrupted local SQLite database file...');
+      try {
+        db.close();
+      } catch {
+        // Ignore close errors
+      }
+      removeCorruptSqliteFiles();
+      db = openSqliteDb();
+      runSchemaInitStatements();
+      return;
+    }
+    throw err;
+  }
 }
